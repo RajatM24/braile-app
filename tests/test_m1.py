@@ -1,9 +1,435 @@
+"""Tests for module 1: raised Braille dot detection.
+
+The tests render deterministic synthetic Braille pages with realistic
+geometry (dot spacing is 3.33x the dot radius, matching physical Braille) and
+then check position, count, radius, deskewing and robustness behaviour.
+"""
+
+from __future__ import annotations
+
+import math
 from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
 from src.contracts import DotDetectionResult
 from src.m1_dot_detect import detect_dots
 
+DOT_SPACING = 20.0
+DOT_RADIUS = 6.0
+CELL_PITCH = 2.5 * DOT_SPACING
+LINE_PITCH = (10.0 / 2.4) * DOT_SPACING
+SPACE = "000000"
 
-def test_detect_dots_contract() -> None:
-    result = detect_dots(Path("dummy.png"))
+
+# ---------------------------------------------------------------------------
+# Synthetic page rendering
+# ---------------------------------------------------------------------------
+
+
+def _layout(
+    lines: list[list[str]],
+    *,
+    spacing: float = DOT_SPACING,
+    margin: float = 60.0,
+    radius: float = DOT_RADIUS,
+) -> list[tuple[float, float]]:
+    """Return the dot centres for ``lines`` of 6-bit Braille cells."""
+
+    cell_pitch = 2.5 * spacing
+    line_pitch = (10.0 / 2.4) * spacing
+    dots: list[tuple[float, float]] = []
+    for line_index, line in enumerate(lines):
+        line_y = margin + line_index * line_pitch
+        for token_index, bits in enumerate(line):
+            if bits == SPACE:
+                continue
+            if len(bits) != 6 or set(bits) - {"0", "1"}:
+                raise ValueError(f"invalid Braille cell: {bits!r}")
+            cell_x = margin + token_index * cell_pitch
+            for bit_index, bit in enumerate(bits):
+                if bit != "1":
+                    continue
+                column, row = divmod(bit_index, 3)
+                dots.append(
+                    (cell_x + column * spacing, line_y + row * spacing)
+                )
+    _ = radius
+    return dots
+
+
+def _render(
+    lines: list[list[str]] | None = None,
+    *,
+    radius: float = DOT_RADIUS,
+    spacing: float = DOT_SPACING,
+    angle: float = 0.0,
+    noise: float = 0.0,
+    gradient: float = 0.0,
+    blur: float = 1.0,
+    fg: float = 45.0,
+    bg: float = 235.0,
+    seed: int = 0,
+    min_width: int = 440,
+    min_height: int = 340,
+) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    """Render a synthetic Braille page and return ``(gray_image, dots)``."""
+
+    dots = _layout(lines or [], spacing=spacing, radius=radius)
+    content_right = max((x for x, _ in dots), default=0.0)
+    content_bottom = max((y for _, y in dots), default=0.0)
+
+    width = int(max(min_width, content_right + 4.0 * radius + 20.0))
+    height = int(max(min_height, content_bottom + 4.0 * radius + 20.0))
+
+    canvas = np.full((height, width), bg, dtype=np.float32)
+    if gradient:
+        ramp = np.linspace(0.0, gradient, width, dtype=np.float32)
+        canvas += ramp[np.newaxis, :]
+
+    for x, y in dots:
+        cv2.circle(
+            canvas,
+            (int(round(x)), int(round(y))),
+            int(round(radius)),
+            float(fg),
+            -1,
+            lineType=cv2.LINE_AA,
+        )
+
+    if blur > 0.0:
+        canvas = cv2.GaussianBlur(canvas, (0, 0), sigmaX=blur, sigmaY=blur)
+
+    if noise > 0.0:
+        rng = np.random.default_rng(seed)
+        canvas += rng.normal(0.0, noise, canvas.shape).astype(np.float32)
+
+    canvas = np.clip(canvas, 0.0, 255.0).astype(np.uint8)
+
+    if angle:
+        centre = ((width - 1) / 2.0, (height - 1) / 2.0)
+        matrix = cv2.getRotationMatrix2D(centre, angle, 1.0)
+        canvas = cv2.warpAffine(
+            canvas,
+            matrix,
+            (width, height),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=float(bg),
+        )
+        rotated = cv2.transform(
+            np.asarray(dots, dtype=np.float64).reshape(-1, 1, 2), matrix
+        ).reshape(-1, 2)
+        dots = [(float(x), float(y)) for x, y in rotated]
+
+    return canvas, dots
+
+
+def _save_png(path: Path, image: np.ndarray) -> Path:
+    """Write ``image`` to ``path`` as PNG, supporting Unicode paths."""
+
+    ok, buffer = cv2.imencode(".png", image)
+    assert ok, "failed to encode test PNG"
+    path.write_bytes(buffer.tobytes())
+    return path
+
+
+def _distance(first: tuple[float, float], second: tuple[float, float]) -> float:
+    return math.hypot(first[0] - second[0], first[1] - second[1])
+
+
+def _assert_all_matched(
+    expected: list[tuple[float, float]],
+    detected: list[tuple[int, int]],
+    tolerance: float = 2.5,
+) -> None:
+    """Assert a one-to-one match between expected and detected centres."""
+
+    assert len(detected) == len(expected), (
+        f"expected {len(expected)} dots, detected {len(detected)}: {detected}"
+    )
+    remaining = [tuple(float(value) for value in point) for point in detected]
+    for target in expected:
+        nearest = min(remaining, key=lambda point: _distance(target, point))
+        distance = _distance(target, nearest)
+        assert distance <= tolerance, (
+            f"dot at {target} matched {nearest} at {distance:.2f}px "
+            f"(tolerance {tolerance}px)"
+        )
+        remaining.remove(nearest)
+
+
+# ---------------------------------------------------------------------------
+# Contract and output shape
+# ---------------------------------------------------------------------------
+
+
+def test_contract_types_and_debug_image(tmp_path: Path) -> None:
+    gray, dots = _render([["100000"]])
+    image_path = _save_png(tmp_path / "single.png", gray)
+
+    result = detect_dots(image_path)
+
     assert isinstance(result, DotDetectionResult)
     assert isinstance(result.dots, list)
+    assert len(result.dots) == 1
+    assert all(isinstance(value, int) for point in result.dots for value in point)
+    assert isinstance(result.avg_radius, float)
+    assert result.avg_radius > 0.0
+    assert isinstance(result.debug_image, np.ndarray)
+    assert result.debug_image.dtype == np.uint8
+    assert result.debug_image.ndim == 3
+    assert result.debug_image.shape[2] == 3
+    assert result.debug_image.shape[:2] == gray.shape
+    _assert_all_matched(dots, result.dots)
+
+
+def test_debug_image_contains_annotations(tmp_path: Path) -> None:
+    gray, _ = _render([["100000"]])
+    result = detect_dots(_save_png(tmp_path / "annotated.png", gray))
+
+    plain = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    assert int(cv2.absdiff(result.debug_image, plain).sum()) > 0
+
+
+def test_blank_page_debug_image_is_unmodified(tmp_path: Path) -> None:
+    gray, _ = _render([])
+    result = detect_dots(_save_png(tmp_path / "blank.png", gray))
+
+    plain = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    assert np.array_equal(result.debug_image, plain)
+
+
+# ---------------------------------------------------------------------------
+# Unreadable input
+# ---------------------------------------------------------------------------
+
+
+def test_missing_file_returns_empty_result(tmp_path: Path) -> None:
+    result = detect_dots(tmp_path / "does-not-exist.png")
+
+    assert result.dots == []
+    assert result.avg_radius == 0.0
+    assert isinstance(result.debug_image, np.ndarray)
+    assert result.debug_image.ndim == 3
+    assert result.debug_image.dtype == np.uint8
+
+
+def test_corrupt_file_returns_empty_result(tmp_path: Path) -> None:
+    corrupt = tmp_path / "corrupt.png"
+    corrupt.write_bytes(b"this is not an image")
+
+    result = detect_dots(corrupt)
+
+    assert result.dots == []
+    assert result.avg_radius == 0.0
+
+
+def test_empty_file_returns_empty_result(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.png"
+    empty.write_bytes(b"")
+
+    result = detect_dots(empty)
+
+    assert result.dots == []
+    assert result.avg_radius == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Detection accuracy
+# ---------------------------------------------------------------------------
+
+
+def test_single_dot_position_and_radius(tmp_path: Path) -> None:
+    gray, dots = _render([["100000"]], radius=7.0)
+    result = detect_dots(_save_png(tmp_path / "single-dot.png", gray))
+
+    _assert_all_matched(dots, result.dots, tolerance=2.0)
+    assert result.avg_radius == pytest.approx(7.0, abs=1.5)
+
+
+def test_full_word_positions(tmp_path: Path) -> None:
+    cells = ["100000", "101000", "100100", "001111"]
+    gray, dots = _render([cells])
+    result = detect_dots(_save_png(tmp_path / "word.png", gray))
+
+    _assert_all_matched(dots, result.dots, tolerance=2.5)
+    assert len(result.dots) == 9
+
+
+def test_multiline_page(tmp_path: Path) -> None:
+    page = [
+        ["100000", "010000"],
+        ["001000", "000100", "000001"],
+        ["100100", "011000"],
+    ]
+    gray, dots = _render(page)
+    result = detect_dots(_save_png(tmp_path / "page.png", gray))
+
+    _assert_all_matched(dots, result.dots, tolerance=2.5)
+    assert len(result.dots) == len(dots)
+
+
+def test_bright_dots_on_dark_paper(tmp_path: Path) -> None:
+    gray, dots = _render([["101010", "010101"]], fg=225.0, bg=90.0)
+    result = detect_dots(_save_png(tmp_path / "bright.png", gray))
+
+    _assert_all_matched(dots, result.dots, tolerance=2.5)
+
+
+def test_low_contrast_noisy_page(tmp_path: Path) -> None:
+    gray, dots = _render(
+        [["110000", "001100", "000011"]],
+        fg=140.0,
+        bg=205.0,
+        noise=6.0,
+        gradient=25.0,
+        blur=1.2,
+        seed=3,
+    )
+    result = detect_dots(_save_png(tmp_path / "noisy.png", gray))
+
+    _assert_all_matched(dots, result.dots, tolerance=3.0)
+
+
+@pytest.mark.parametrize("angle", [6.0, -4.5])
+def test_skewed_page_is_deskewed(tmp_path: Path, angle: float) -> None:
+    page = [
+        ["100000", "010000", "001000"],
+        ["100100", "011000", "000111"],
+        ["111111", "000000", "100001"],
+    ]
+    # Rendering rotates the content; detection must rotate it back, so the
+    # deskewed centres land near the unrotated layout coordinates.
+    gray, _ = _render(page, angle=angle)
+    expected = _layout(page)
+    result = detect_dots(_save_png(tmp_path / "skewed.png", gray))
+
+    _assert_all_matched(expected, result.dots, tolerance=3.5)
+    assert result.avg_radius == pytest.approx(DOT_RADIUS, abs=1.5)
+
+    rows = sorted(point[1] for point in result.dots)
+    groups: list[list[int]] = [[rows[0]]]
+    for value in rows[1:]:
+        if value - groups[-1][-1] <= 0.6 * DOT_SPACING:
+            groups[-1].append(value)
+        else:
+            groups.append([value])
+    # Three text lines, each with three dot rows (top/middle/bottom).
+    assert len(groups) == 9, f"expected 9 dot rows, got {groups}"
+    for group in groups:
+        assert max(group) - min(group) <= 4, f"row not level after deskew: {group}"
+
+
+def test_radius_tracks_scale(tmp_path: Path) -> None:
+    spacing = 30.0
+    radius = 9.0
+    gray, dots = _render(
+        [["100000", "111000"]], radius=radius, spacing=spacing
+    )
+    result = detect_dots(_save_png(tmp_path / "large-dots.png", gray))
+
+    _assert_all_matched(dots, result.dots, tolerance=3.0)
+    assert result.avg_radius == pytest.approx(radius, abs=2.0)
+
+
+def test_dots_are_sorted_row_major(tmp_path: Path) -> None:
+    gray, _ = _render([["100000", "111000"]])
+    result = detect_dots(_save_png(tmp_path / "sorted.png", gray))
+
+    ordering = [(point[1], point[0]) for point in result.dots]
+    assert ordering == sorted(ordering)
+
+
+def test_detects_nothing_on_blank_noisy_page(tmp_path: Path) -> None:
+    gray, _ = _render([], noise=6.0, gradient=20.0, blur=1.2, seed=11)
+    result = detect_dots(_save_png(tmp_path / "blank-noise.png", gray))
+
+    assert result.dots == []
+    assert result.avg_radius == 0.0
+
+
+# ---------------------------------------------------------------------------
+# File formats and paths
+# ---------------------------------------------------------------------------
+
+
+def test_unicode_filename(tmp_path: Path) -> None:
+    gray, dots = _render([["100000", "010010"]])
+    image_path = _save_png(tmp_path / "ब्रेल_पृष्ठ.png", gray)
+
+    result = detect_dots(image_path)
+
+    _assert_all_matched(dots, result.dots, tolerance=2.5)
+
+
+def test_grayscale_and_colour_inputs_agree(tmp_path: Path) -> None:
+    gray, dots = _render([["100000", "010010", "001001"]])
+    gray_path = _save_png(tmp_path / "gray.png", gray)
+    colour_path = _save_png(tmp_path / "colour.png", cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+
+    gray_result = detect_dots(gray_path)
+    colour_result = detect_dots(colour_path)
+
+    _assert_all_matched(dots, gray_result.dots, tolerance=2.5)
+    _assert_all_matched(dots, colour_result.dots, tolerance=2.5)
+    assert colour_result.dots == gray_result.dots
+
+
+def test_very_large_image_is_downscaled_consistently(tmp_path: Path) -> None:
+    spacing = 55.0
+    radius = 17.0
+    page = [
+        ["100000", "010000", "001000", "000100", "000010", "000001",
+         "100100", "011000", "000111", "101010"],
+        ["100001", "010010", "001100", "110000", "001001", "000110",
+         "100010", "010100", "001010", "000101"],
+    ]
+    gray, dots = _render(page, radius=radius, spacing=spacing)
+    assert gray.shape[1] > 1400, "fixture must exceed the work-size limit"
+
+    result = detect_dots(_save_png(tmp_path / "huge.png", gray))
+
+    assert max(result.debug_image.shape[:2]) <= 1400
+    scale = result.debug_image.shape[1] / gray.shape[1]
+    expected = [(x * scale, y * scale) for x, y in dots]
+    _assert_all_matched(expected, result.dots, tolerance=3.0)
+    height, width = result.debug_image.shape[:2]
+    for x, y in result.dots:
+        assert 0 <= x < width
+        assert 0 <= y < height
+
+
+# ---------------------------------------------------------------------------
+# Integration with module 2 (read-only consumer of this contract)
+# ---------------------------------------------------------------------------
+
+
+def test_detections_round_trip_through_module_two(tmp_path: Path) -> None:
+    from src.m2_grid_cells import dots_to_cells
+
+    cells = ["100000", "110000", "100100"]
+    gray, _ = _render([cells])
+    detection = detect_dots(_save_png(tmp_path / "round-trip.png", gray))
+
+    grid = dots_to_cells(detection)
+
+    assert grid.lines == [cells]
+    assert grid.annotated_image.shape[:2] == detection.debug_image.shape[:2]
+
+
+def test_multiline_round_trip_with_word_space(tmp_path: Path) -> None:
+    from src.m2_grid_cells import dots_to_cells
+
+    page = [
+        ["100000", "110000", "100100", SPACE, "001111"],
+        ["100001", "010010", "000111"],
+    ]
+    gray, _ = _render(page, angle=3.0, noise=4.0, gradient=15.0, seed=9)
+    detection = detect_dots(_save_png(tmp_path / "page-round-trip.png", gray))
+
+    grid = dots_to_cells(detection)
+
+    assert grid.lines == page
