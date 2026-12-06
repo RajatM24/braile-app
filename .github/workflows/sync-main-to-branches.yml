@@ -1,0 +1,94 @@
+name: Sync main into other branches
+
+# One-way sync: changes on main are merged into every other branch.
+# Pushes made by this workflow target non-main branches only, so it cannot
+# trigger itself and cannot merge another branch back into main.
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-main-into-branches
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge main into all branches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge main into every other branch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin --prune
+
+          branches="$(
+            git for-each-ref \
+              --format='%(refname:lstrip=3)' \
+              refs/remotes/origin \
+            | grep -vE '^(HEAD|main)$' || true
+          )"
+
+          if [ -z "$branches" ]; then
+            echo "No other branches to sync."
+            exit 0
+          fi
+
+          failures=0
+          while IFS= read -r branch; do
+            if [ -z "$branch" ]; then
+              continue
+            fi
+
+            echo "::group::Syncing main -> ${branch}"
+
+            # Always start from the current remote state of this branch.
+            git checkout --force -B "${branch}" "origin/${branch}"
+
+            if git merge-base --is-ancestor origin/main HEAD; then
+              echo "${branch} already contains all changes from main."
+              echo "- ✅ \`${branch}\`: already up to date" >> "$GITHUB_STEP_SUMMARY"
+              echo "::endgroup::"
+              git checkout --force --detach origin/main >/dev/null 2>&1 || true
+              continue
+            fi
+
+            if git merge --no-edit origin/main; then
+              if git push origin "HEAD:refs/heads/${branch}"; then
+                echo "- ✅ \`${branch}\`: merged latest \`main\`" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::warning::Push rejected for ${branch}; branch protection may require a pull request."
+                echo "- ⚠️ \`${branch}\`: merged locally but push was rejected" >> "$GITHUB_STEP_SUMMARY"
+                failures=$((failures + 1))
+              fi
+            else
+              git merge --abort || true
+              echo "::warning::Merge conflict while syncing main into ${branch}; branch was left unchanged."
+              echo "- ❌ \`${branch}\`: merge conflict with \`main\` (left unchanged)" >> "$GITHUB_STEP_SUMMARY"
+              failures=$((failures + 1))
+            fi
+
+            echo "::endgroup::"
+            git checkout --force --detach origin/main >/dev/null 2>&1 || true
+          done <<< "$branches"
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} branch(es) could not be synced. See the job summary."
+            exit 1
+          fi
