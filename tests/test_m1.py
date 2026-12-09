@@ -127,6 +127,74 @@ def _render(
     return canvas, dots
 
 
+def _render_directional(
+    lines: list[list[str]],
+    *,
+    radius: float = 10.0,
+    spacing: float = 40.0,
+    offset: float = 7.0,
+    lobe_radius: float = 6.0,
+    light_angle_deg: float = 0.0,
+    dark_value: float = 40.0,
+    light_value: float = 225.0,
+    paper: float = 130.0,
+    blur: float = 1.0,
+    noise: float = 0.0,
+    seed: int = 0,
+) -> tuple[np.ndarray, list[tuple[float, float]]]:
+    """Render raised dots with a bright highlight and a dark shadow lobe.
+
+    Each physical dot is drawn as two offset round lobes: a highlight on the
+    lit side and a shadow on the opposite side, separated by ``2 * offset``.
+    The true dot centre lies halfway between them.
+    """
+
+    dots = _layout(lines, spacing=spacing, radius=radius)
+    content_right = max((x for x, _ in dots), default=0.0)
+    content_bottom = max((y for _, y in dots), default=0.0)
+    width = int(max(440, content_right + 4.0 * radius + 40.0))
+    height = int(max(340, content_bottom + 4.0 * radius + 40.0))
+
+    canvas = np.full((height, width), paper, dtype=np.float32)
+    theta = math.radians(light_angle_deg)
+    axis_x, axis_y = math.cos(theta), math.sin(theta)
+    for x, y in dots:
+        highlight = (
+            int(round(x - axis_x * offset)),
+            int(round(y - axis_y * offset)),
+        )
+        shadow = (
+            int(round(x + axis_x * offset)),
+            int(round(y + axis_y * offset)),
+        )
+        cv2.circle(
+            canvas,
+            highlight,
+            int(round(lobe_radius)),
+            float(light_value),
+            -1,
+            lineType=cv2.LINE_AA,
+        )
+        cv2.circle(
+            canvas,
+            shadow,
+            int(round(lobe_radius)),
+            float(dark_value),
+            -1,
+            lineType=cv2.LINE_AA,
+        )
+
+    if blur > 0.0:
+        canvas = cv2.GaussianBlur(canvas, (0, 0), sigmaX=blur, sigmaY=blur)
+
+    if noise > 0.0:
+        rng = np.random.default_rng(seed)
+        canvas += rng.normal(0.0, noise, canvas.shape).astype(np.float32)
+
+    canvas = np.clip(canvas, 0.0, 255.0).astype(np.uint8)
+    return canvas, dots
+
+
 def _save_png(path: Path, image: np.ndarray) -> Path:
     """Write ``image`` to ``path`` as PNG, supporting Unicode paths."""
 
@@ -207,14 +275,11 @@ def test_blank_page_debug_image_is_unmodified(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_missing_file_returns_empty_result(tmp_path: Path) -> None:
-    result = detect_dots(tmp_path / "does-not-exist.png")
+def test_missing_file_raises_file_not_found(tmp_path: Path) -> None:
+    missing = tmp_path / "does-not-exist.png"
 
-    assert result.dots == []
-    assert result.avg_radius == 0.0
-    assert isinstance(result.debug_image, np.ndarray)
-    assert result.debug_image.ndim == 3
-    assert result.debug_image.dtype == np.uint8
+    with pytest.raises(FileNotFoundError, match="Image not found"):
+        detect_dots(missing)
 
 
 def test_corrupt_file_returns_empty_result(tmp_path: Path) -> None:
@@ -292,6 +357,57 @@ def test_low_contrast_noisy_page(tmp_path: Path) -> None:
     result = detect_dots(_save_png(tmp_path / "noisy.png", gray))
 
     _assert_all_matched(dots, result.dots, tolerance=3.0)
+
+
+def test_strong_gradient_and_noise_keeps_bright_edge_dots(tmp_path: Path) -> None:
+    # Paper brightness sweeps through roughly +/-25 grey levels and saturates
+    # near white on the right, the classic case where a single global
+    # threshold loses every dot on the bright edge.
+    page = [
+        ["100000", "010000", "001000", "000100", "000010", "000001"],
+        ["111000", "000111", "101010", "010101", "110011", "001100"],
+    ]
+    gray, dots = _render(
+        page,
+        fg=60.0,
+        bg=225.0,
+        gradient=50.0,
+        noise=5.0,
+        blur=1.3,
+        seed=7,
+    )
+    result = detect_dots(_save_png(tmp_path / "gradient.png", gray))
+
+    _assert_all_matched(dots, result.dots, tolerance=3.0)
+
+    width = gray.shape[1]
+    bright_edge = [(x, y) for x, y in dots if x >= 0.65 * width]
+    assert bright_edge, "fixture must place dots on the bright edge"
+    for target in bright_edge:
+        nearest = min(result.dots, key=lambda point: _distance(target, point))
+        assert _distance(target, nearest) <= 3.0, (
+            f"dot on the bright edge at {target} was missed"
+        )
+
+
+def test_highlight_and_shadow_pair_into_full_dome(tmp_path: Path) -> None:
+    # Each dot is a bright lobe plus a dark lobe 14px apart (about one dot
+    # diameter), so neither lobe alone sits on the physical dot centre.
+    offset = 7.0
+    lobe_radius = 6.0
+    gray, dots = _render_directional(
+        [["101010", "010101"]],
+        offset=offset,
+        lobe_radius=lobe_radius,
+        noise=3.0,
+        seed=5,
+    )
+    result = detect_dots(_save_png(tmp_path / "dome.png", gray))
+
+    _assert_all_matched(dots, result.dots, tolerance=2.5)
+    # The reported radius spans the whole dome, not one crescent.
+    assert result.avg_radius == pytest.approx(offset + lobe_radius, abs=2.5)
+    assert result.avg_radius > 1.4 * lobe_radius
 
 
 @pytest.mark.parametrize("angle", [6.0, -4.5])

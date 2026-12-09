@@ -15,15 +15,23 @@ Design notes
   annotations onto ``debug_image`` and estimates dot spacing from
   ``avg_radius`` (real Braille spacing is about 3.2 dot radii).
 * **Polarity.** Depending on lighting a dot can be darker or brighter than
-  the paper.  Both polarities are thresholded independently and the polarity
-  that yields the most convincing set of circular blobs wins; the two masks
-  are never merged, because anti-aliasing halos around dark dots otherwise
-  fuse neighbouring dots into one large blob.
+  the paper.  Uneven illumination (for example a strong left-to-right
+  gradient) can also make one polarity vanish on the bright edge of a page,
+  so both polarities are thresholded independently and their valid circular
+  candidates are *merged* rather than one polarity being discarded.  Shape and
+  signed local-contrast checks reject anti-aliasing halos, so merging does not
+  fuse neighbouring dark dots.
+* **Dome pairing.** A raised dot lit from one side often produces a bright
+  highlight on the lit side and a dark shadow on the opposite side.  When the
+  two candidates sit 0.5-1.5 dot diameters apart along the illumination axis
+  they are paired: the reported centre is the midpoint and the radius spans
+  the full dome instead of the narrow crescent.
 * **Deskew.** The skew angle maximises the variance of the horizontal
   projection profile of the dot mask; the page is rotated once by that angle.
-* **Failure handling.** A missing, empty or non-image file yields an empty
-  detection instead of an exception, so the desktop pipeline can report
-  "no dots found" rather than crashing.
+* **Failure handling.** A missing path raises :class:`FileNotFoundError` so a
+  caller cannot silently treat a typo as a blank page.  A file that exists but
+  is empty or cannot be decoded still yields an empty detection, keeping the
+  desktop pipeline resilient to unreadable selections.
 """
 
 from __future__ import annotations
@@ -59,6 +67,12 @@ _MAX_SKEW_DEG = 10.0
 _SKEW_GAIN = 1.10
 # Fewer dots than this cannot define reliable text rows, so skip deskewing.
 _MIN_DOTS_FOR_SKEW = 6
+# A dot lit from one side shows a highlight and a shadow.  They are paired
+# when their centres are this many dot diameters apart ...
+_PAIR_MIN_DIAMETERS = 0.5
+_PAIR_MAX_DIAMETERS = 1.5
+# ... and point in roughly the same direction on the page (the light axis).
+_PAIR_ANGLE_TOL_DEG = 35.0
 
 
 class _Candidate(NamedTuple):
@@ -304,15 +318,6 @@ def _contour_candidates(
     return candidates
 
 
-def _candidate_score(candidates: list[_Candidate]) -> float:
-    """Rank a polarity: many dots is good, round dots are better."""
-
-    if not candidates:
-        return 0.0
-    median_quality = float(np.median([candidate.quality for candidate in candidates]))
-    return len(candidates) * (0.5 + 0.5 * median_quality)
-
-
 def _filter_by_consensus(candidates: list[_Candidate]) -> list[_Candidate]:
     """Keep the dominant dot-size cluster, discarding specks and blobs."""
 
@@ -393,26 +398,149 @@ def _hough_candidates(flat: np.ndarray, gate: float) -> list[_Candidate]:
     return candidates
 
 
+def _pair_highlights_and_shadows(
+    highlights: list[_Candidate], shadows: list[_Candidate]
+) -> list[_Candidate]:
+    """Merge highlight/shadow twins of the same raised dot.
+
+    A dot illuminated from one side yields a bright candidate on the lit side
+    and a dark candidate on the opposite side.  The physical dot centre is the
+    midpoint of the two, and its radius is the half-span of the pair rather
+    than the width of either crescent.
+
+    Pairs are only formed when their separation is between
+    ``_PAIR_MIN_DIAMETERS`` and ``_PAIR_MAX_DIAMETERS`` dot diameters and,
+    when several pairs exist, when the highlight-to-shadow direction agrees
+    with the page's dominant illumination axis.  Anything unpaired is kept
+    unchanged so ordinary single-polarity dots still work.
+    """
+
+    if not highlights or not shadows:
+        return list(highlights) + list(shadows)
+
+    radii = [candidate.radius for candidate in highlights]
+    radii.extend(candidate.radius for candidate in shadows)
+    reference_diameter = 2.0 * float(np.median(radii))
+    if reference_diameter <= 0.0:
+        return list(highlights) + list(shadows)
+
+    minimum = _PAIR_MIN_DIAMETERS * reference_diameter
+    maximum = _PAIR_MAX_DIAMETERS * reference_diameter
+
+    raw_pairs: list[tuple[float, int, int]] = []
+    for highlight_index, highlight in enumerate(highlights):
+        for shadow_index, shadow in enumerate(shadows):
+            distance = math.hypot(highlight.x - shadow.x, highlight.y - shadow.y)
+            if minimum <= distance <= maximum:
+                raw_pairs.append((distance, highlight_index, shadow_index))
+
+    if not raw_pairs:
+        return list(highlights) + list(shadows)
+
+    # Estimate the illumination axis from the plausible pairs.  Angles are
+    # doubled before averaging so that opposite directions wrap correctly.
+    axis: float | None = None
+    if len(raw_pairs) >= 2:
+        doubled = [
+            2.0
+            * math.atan2(
+                shadows[shadow_index].y - highlights[highlight_index].y,
+                shadows[shadow_index].x - highlights[highlight_index].x,
+            )
+            for _, highlight_index, shadow_index in raw_pairs
+        ]
+        axis = 0.5 * math.atan2(
+            float(np.mean(np.sin(doubled))),
+            float(np.mean(np.cos(doubled))),
+        )
+
+    tolerance = math.radians(_PAIR_ANGLE_TOL_DEG)
+    paired: list[_Candidate] = []
+    used_highlights: set[int] = set()
+    used_shadows: set[int] = set()
+
+    for distance, highlight_index, shadow_index in sorted(raw_pairs):
+        if highlight_index in used_highlights or shadow_index in used_shadows:
+            continue
+
+        highlight = highlights[highlight_index]
+        shadow = shadows[shadow_index]
+        if axis is not None:
+            angle = math.atan2(shadow.y - highlight.y, shadow.x - highlight.x)
+            # Compare directions modulo half a turn (a line, not a vector).
+            delta = (angle - axis + math.pi / 2.0) % math.pi - math.pi / 2.0
+            if abs(delta) > tolerance:
+                continue
+
+        used_highlights.add(highlight_index)
+        used_shadows.add(shadow_index)
+        paired.append(
+            _Candidate(
+                0.5 * (highlight.x + shadow.x),
+                0.5 * (highlight.y + shadow.y),
+                0.5 * distance + max(highlight.radius, shadow.radius),
+                max(highlight.quality, shadow.quality),
+            )
+        )
+
+    paired.extend(
+        candidate
+        for index, candidate in enumerate(highlights)
+        if index not in used_highlights
+    )
+    paired.extend(
+        candidate
+        for index, candidate in enumerate(shadows)
+        if index not in used_shadows
+    )
+    return paired
+
+
+def _candidate_mask(shape: tuple[int, ...], candidates: list[_Candidate]) -> np.ndarray:
+    """Rasterise candidate dots into a clean mask for deskew estimation."""
+
+    mask = np.zeros(shape[:2], dtype=np.uint8)
+    for candidate in candidates:
+        cv2.circle(
+            mask,
+            (int(round(candidate.x)), int(round(candidate.y))),
+            max(1, int(round(candidate.radius))),
+            255,
+            -1,
+        )
+    return mask
+
+
 def _select_polarity(flat: np.ndarray) -> tuple[list[_Candidate], np.ndarray]:
-    """Detect dots with both polarities and keep the more convincing one."""
+    """Detect dots in both polarities and merge the valid candidates.
+
+    Unlike a winner-takes-all selection, no polarity is thrown away: a strong
+    lighting gradient can hide dark dots on one edge while another dot only
+    appears as a highlight.  Each polarity is filtered independently, then
+    highlight/shadow twins are paired into a single full-dome detection.
+    """
 
     gate = _contrast_gate(flat)
-    best: list[_Candidate] = []
-    best_mask = np.zeros(flat.shape, dtype=np.uint8)
-    best_score = 0.0
+    masks = _polarity_masks(flat)
+    per_polarity: list[list[_Candidate]] = []
 
-    for dark, mask in zip((True, False), _polarity_masks(flat)):
+    for dark, mask in zip((True, False), masks):
         candidates = _contour_candidates(mask, flat, gate, dark)
-        score = _candidate_score(candidates)
-        if score > best_score:
-            best, best_mask, best_score = candidates, mask, score
+        candidates = _filter_by_consensus(candidates)
+        candidates = [_refine_centre(candidate, mask) for candidate in candidates]
+        per_polarity.append(candidates)
 
-    if not best:
+    # ``_polarity_masks`` returns dark first, then bright.
+    dark_candidates, bright_candidates = per_polarity
+
+    if not bright_candidates and not dark_candidates:
         fallback = _hough_candidates(flat, gate)
         if fallback:
-            return fallback, best_mask
+            return fallback, _candidate_mask(flat.shape, fallback)
 
-    return best, best_mask
+    merged = _pair_highlights_and_shadows(bright_candidates, dark_candidates)
+    merged = _deduplicate(merged)
+    return merged, _candidate_mask(flat.shape, merged)
 
 
 def _refine_centre(candidate: _Candidate, mask: np.ndarray) -> _Candidate:
@@ -575,11 +703,18 @@ def detect_dots(image_path: Path) -> DotDetectionResult:
         pixels, and ``debug_image`` is a BGR image with the detections drawn on
         it.  Both coordinates and radius refer to ``debug_image``.
 
-    Unreadable input yields an empty result rather than raising, keeping the
-    desktop pipeline resilient to bad file selections.
+    Unreadable input that exists but cannot be decoded yields an empty result
+    rather than raising, keeping the desktop pipeline resilient to bad file
+    selections.  A path that does not exist raises :class:`FileNotFoundError`
+    so a mistyped filename is reported instead of silently treated as a blank
+    page.
     """
 
-    image = _read_image(Path(image_path))
+    source = Path(image_path)
+    if not source.exists():
+        raise FileNotFoundError(f"Image not found: {image_path}")
+
+    image = _read_image(source)
     if image is None or image.size == 0:
         return DotDetectionResult(
             dots=[],
@@ -608,10 +743,6 @@ def detect_dots(image_path: Path) -> DotDetectionResult:
         flat = _flatten_illumination(gray)
         candidates, mask = _select_polarity(flat)
 
-    candidates = [
-        _refine_centre(candidate, mask)
-        for candidate in _deduplicate(_filter_by_consensus(candidates))
-    ]
     candidates = _deduplicate(candidates)
 
     debug_image = _render_debug(gray, candidates)
