@@ -14,8 +14,6 @@ from src.m2_grid_cells import dots_to_cells
 
 DOT_SPACING = 20.0
 DOT_RADIUS = 6.0
-CELL_PITCH = 2.5 * DOT_SPACING
-LINE_PITCH = (10.0 / 2.4) * DOT_SPACING
 MARGIN = 30.0
 SPACE = "000000"
 
@@ -25,36 +23,48 @@ def _make_detection(
     *,
     jitter: float = 0.0,
     seed: int = 7,
+    dot_spacing: float = DOT_SPACING,
+    offset: tuple[float, float] = (0.0, 0.0),
+    avg_radius: float = DOT_RADIUS,
 ) -> DotDetectionResult:
-    """Synthesise Braille dots for the given per-line cell patterns."""
+    """Synthesise Braille dots for the given per-line cell patterns.
+
+    ``dot_spacing`` sets the true intra-cell pitch, ``offset`` shifts every dot
+    coordinate, and ``avg_radius`` is what the upstream dot detector reports.
+    Keeping these independent lets tests model an underestimated radius (for
+    example from highlight-crescent bias) without moving the real dots.
+    """
 
     rng = np.random.default_rng(seed)
     dots: list[tuple[float, float]] = []
     max_tokens = 1
+    cell_pitch = 2.5 * dot_spacing
+    line_pitch = (10.0 / 2.4) * dot_spacing
+    offset_x, offset_y = offset
 
     for line_index, line in enumerate(lines):
         max_tokens = max(max_tokens, len(line))
-        line_y = MARGIN + line_index * LINE_PITCH
+        line_y = MARGIN + line_index * line_pitch
         for token_index, bits in enumerate(line):
             if bits == SPACE:
                 continue
-            cell_x = MARGIN + token_index * CELL_PITCH
+            cell_x = MARGIN + token_index * cell_pitch
             for dot_index, bit in enumerate(bits):
                 if bit != "1":
                     continue
                 column = dot_index // 3
                 row = dot_index % 3
-                x = cell_x + column * DOT_SPACING
-                y = line_y + row * DOT_SPACING
+                x = cell_x + column * dot_spacing + offset_x
+                y = line_y + row * dot_spacing + offset_y
                 if jitter:
-                    x += rng.uniform(-jitter * DOT_SPACING, jitter * DOT_SPACING)
-                    y += rng.uniform(-jitter * DOT_SPACING, jitter * DOT_SPACING)
+                    x += rng.uniform(-jitter * dot_spacing, jitter * dot_spacing)
+                    y += rng.uniform(-jitter * dot_spacing, jitter * dot_spacing)
                 dots.append((x, y))
 
-    width = int(MARGIN * 2 + max_tokens * CELL_PITCH + DOT_SPACING)
-    height = int(MARGIN * 2 + max(0, len(lines) - 1) * LINE_PITCH + 3 * DOT_SPACING)
+    width = int(MARGIN * 2 + max_tokens * cell_pitch + dot_spacing)
+    height = int(MARGIN * 2 + max(0, len(lines) - 1) * line_pitch + 3 * dot_spacing)
     image = np.zeros((height, width, 3), dtype=np.uint8)
-    return DotDetectionResult(dots=dots, avg_radius=DOT_RADIUS, debug_image=image)
+    return DotDetectionResult(dots=dots, avg_radius=avg_radius, debug_image=image)
 
 
 @pytest.mark.parametrize(
@@ -355,3 +365,33 @@ def test_visual_verification_artifact() -> None:
     assert preview_path.exists()
     assert preview_path.stat().st_size > 0
     assert result.lines == [tokens]
+
+
+def test_underestimated_radius_keeps_exact_cells() -> None:
+    """A biased ``avg_radius`` must not break cell-pitch inference.
+
+    The dot detector can under-report the radius when only a highlight crescent
+    is segmented, so ``avg_radius`` may be far smaller than the real dots.  Cell
+    geometry has to come from the observed dot-to-dot distances instead.
+    """
+
+    # Every non-blank 6-bit cell, including right-column-only and sparse cells.
+    patterns = [format(value, "06b") for value in range(1, 64)]
+    paragraph = [patterns[index:index + 9] for index in range(0, len(patterns), 9)]
+
+    detection = _make_detection(
+        paragraph,
+        dot_spacing=26.0,
+        offset=(-3.5, -3.5),
+        avg_radius=5.5,
+    )
+
+    # Guard the premise: the reported radius is much smaller than the true pitch.
+    assert detection.avg_radius < 26.0 / 3.2
+
+    result = dots_to_cells(detection)
+
+    assert len(result.lines) == len(paragraph)
+    assert result.lines == paragraph
+    reconstructed = sum(1 for line in result.lines for bits in line if bits != SPACE)
+    assert reconstructed == len(patterns)

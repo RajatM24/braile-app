@@ -167,6 +167,50 @@ def _cluster_rows(
     ]
 
 
+# Ratios a horizontal dot gap can take relative to the intra-cell dot spacing
+# ``dx``.  Within one dot row the possible gaps are ``dx`` (left to right
+# column of a cell) and ``1.5 * dx`` (right column to the next cell's left
+# column), plus larger multiples when columns or whole cells are unoccupied.
+_HORIZONTAL_GAP_RATIOS = (1.0, 1.5, 2.5, 3.5, 4.0, 5.0, 6.0)
+
+# Ratios a vertical gap between consecutive dot rows can take relative to the
+# intra-cell dot spacing ``dy``: one or two spacings inside a line, or a full
+# line pitch (``_LINE_PITCH_RATIO`` spacings) minus the rows missing at the
+# line boundary.
+_VERTICAL_GAP_RATIOS = (
+    1.0,
+    2.0,
+    _LINE_PITCH_RATIO - 2.0,
+    _LINE_PITCH_RATIO - 1.0,
+    _LINE_PITCH_RATIO,
+)
+
+
+def _row_gap_hint(rows: Sequence[_Row], floor: float) -> float | None:
+    """Estimate one intra-cell dot spacing from within-row dot distances.
+
+    Horizontal distances between detected dots do not depend on the dot radius,
+    so they stay accurate even when ``avg_radius`` is biased low.  The lower
+    quartile of the observed gaps is a stable estimate of the fundamental dot
+    spacing: it ignores the long inter-cell and word gaps but is robust to a
+    few outlying or duplicate detections.
+    """
+
+    gaps: list[float] = []
+    for row in rows:
+        xs = sorted(point[0] for point in row.points)
+        gaps.extend(
+            right - left
+            for left, right in zip(xs, xs[1:])
+            if right - left > floor
+        )
+    if not gaps:
+        return None
+
+    gaps.sort()
+    return float(gaps[int(0.25 * (len(gaps) - 1))])
+
+
 def _estimate_vertical_spacing(
     rows: Sequence[_Row], fallback: float
 ) -> float:
@@ -176,6 +220,11 @@ def _estimate_vertical_spacing(
     example a line consisting of single-dot cells), all observed row gaps are
     line gaps rather than intra-cell gaps.  The radius-based fallback prevents
     such pages from being collapsed into a single line.
+
+    The reported dot radius can be much smaller than the real one (e.g. when
+    only a highlight crescent is segmented), which lowers ``fallback`` below the
+    true pitch.  The observed within-row dot gaps are radius-independent, so
+    they are used to anchor the scale whenever they are available.
     """
 
     if len(rows) < 2:
@@ -197,12 +246,50 @@ def _estimate_vertical_spacing(
     if near_prior:
         return _median(near_prior, fallback)
 
+    hint = _row_gap_hint(rows, floor=0.30 * fallback)
+    if hint is not None and hint > 0.0:
+        # Candidate spacings implied by the horizontal gaps, scored against the
+        # vertical gap structure.  Ties prefer the larger spacing, because
+        # halving an exact fit can create a second spurious exact fit.
+        def vertical_residual(candidate: float) -> float:
+            return sum(
+                min(
+                    abs(gap / candidate - allowed) / allowed
+                    for allowed in _VERTICAL_GAP_RATIOS
+                )
+                for gap in gaps
+            ) / len(gaps)
+
+        candidates = [hint / ratio for ratio in _HORIZONTAL_GAP_RATIOS]
+        best = min(
+            candidates,
+            key=lambda candidate: (
+                round(vertical_residual(candidate), 9),
+                -candidate,
+            ),
+        )
+
+        # Snap each vertical gap to its closest allowed ratio and take the
+        # median spacing.  This removes the small bias that jittered horizontal
+        # gaps can introduce into the candidate itself.
+        snapped = [
+            gap
+            / min(
+                _VERTICAL_GAP_RATIOS,
+                key=lambda allowed: abs(gap / best - allowed),
+            )
+            for gap in gaps
+        ]
+        return _median(snapped, best)
+
     smallest = min(gaps)
-    if smallest <= 2.5 * fallback:
-        # Only top+bottom rows were observed; their gap is twice the dot pitch.
-        return 0.5 * smallest
-    # Every observed gap is a full line gap (e.g. a page of single-row lines).
-    return fallback
+    if smallest > 2.5 * fallback:
+        # Every observed gap is a full line gap (e.g. a page of single-row
+        # lines).  Dividing by the physical line pitch recovers the dot spacing
+        # from the observed geometry instead of trusting the reported radius.
+        return smallest / _LINE_PITCH_RATIO
+    # Only top+bottom rows were observed; their gap is twice the dot pitch.
+    return 0.5 * smallest
 
 
 def _assign_row_to_lattice(
@@ -704,10 +791,15 @@ def dots_to_cells(detection: DotDetectionResult) -> GridResult:
         return GridResult(lines=[], annotated_image=annotated_image)
 
     avg_radius = float(detection.avg_radius) if detection.avg_radius else 0.0
-    radius = avg_radius if avg_radius > 0 else _nearest_neighbour_radius(dots)
+    # Nearest-neighbour distances size the dots from the data itself, so they
+    # stay usable when ``avg_radius`` is underestimated (crescent bias).
+    observed_radius = _nearest_neighbour_radius(dots)
+    radius = avg_radius if avg_radius > 0 else observed_radius
     fallback_dy = max(1.0, radius / _DOT_RADIUS_TO_SPACING)
 
-    row_tolerance = max(1.0, 1.10 * radius)
+    # Use the larger of the reported and observed radius so that a biased
+    # ``avg_radius`` can never make the row/column clustering too tight.
+    row_tolerance = max(1.0, 1.10 * max(radius, observed_radius))
     rows = _cluster_rows(dots, row_tolerance)
     dy = _estimate_vertical_spacing(rows, fallback_dy)
     dy = max(1e-6, dy)
