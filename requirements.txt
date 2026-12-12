@@ -1,6 +1,7 @@
 opencv-python>=4.9.0
 numpy>=1.26.0
 customtkinter>=5.2.2
+pillow>=10.0.0
 piper-tts>=1.4.0
 sounddevice>=0.4.6
 pytest>=8.0.0
