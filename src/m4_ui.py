@@ -1,13 +1,704 @@
+"""Module 4: offline CustomTkinter desktop app for Hindi Braille OCR + TTS.
+
+The module is deliberately import-safe: importing :mod:`src.m4_ui` only loads
+libraries and helper functions.  A Tk window is created exclusively when
+:func:`launch_app` is called, which keeps headless pytest runs clean.
+
+Threading model
+---------------
+OCR/TTS and audio playback can take seconds, so they run in daemon
+``threading.Thread`` workers.  Workers never touch Tk widgets directly; every
+widget update is marshalled back to the Tk main loop with ``after(0, ...)``.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+from pathlib import Path
+
+import cv2
 import customtkinter as ctk
+import numpy as np
+from PIL import Image
+
+from src.contracts import (
+    DEFAULT_MODEL_PATH,
+    DotDetectionResult,
+    GridResult,
+    TranslationResult,
+)
+from src.m5_tts import play_wav
+from src.pipeline import run_ocr_timed, run_pipeline_timed
+
+__all__ = ["BrailleApp", "launch_app"]
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+UI_MODEL_PATH = (
+    DEFAULT_MODEL_PATH
+    if DEFAULT_MODEL_PATH.is_absolute()
+    else PROJECT_ROOT / DEFAULT_MODEL_PATH
+)
+UI_AUDIO_PATH = PROJECT_ROOT / "tmp" / "output.wav"
+
+_IMAGE_FILETYPES = [
+    ("Braille images", "*.png *.jpg *.jpeg *.bmp"),
+    ("PNG images", "*.png"),
+    ("JPEG images", "*.jpg *.jpeg"),
+    ("Bitmap images", "*.bmp"),
+    ("All files", "*.*"),
+]
+
+_MAX_PREVIEW_WIDTH = 620
+_MAX_PREVIEW_HEIGHT = 500
+_PLACEHOLDER_TEXT = "No image loaded"
+_WARNING_COLOR = ("#B45309", "#FBBF24")
+_ERROR_COLOR = ("#B91C1C", "#F87171")
+
+
+# ---------------------------------------------------------------------------
+# Pure image helpers (kept separate so they are easy to reason about/test)
+# ---------------------------------------------------------------------------
+
+
+def _read_bgr_image(path: Path) -> np.ndarray:
+    """Read an image through Path so non-ASCII Windows paths also work."""
+
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise OSError(f"Could not read image file: {path}") from exc
+
+    if not raw:
+        raise ValueError(f"Image file is empty: {path}")
+
+    buffer = np.frombuffer(raw, dtype=np.uint8)
+    image = cv2.imdecode(buffer, cv2.IMREAD_COLOR) if buffer.size else None
+    if image is None or image.size == 0:
+        raise ValueError(f"Could not decode image file: {path}")
+    return image
+
+
+def _to_pil(image: np.ndarray) -> Image.Image:
+    """Convert an OpenCV BGR / grayscale ``ndarray`` to a PIL RGB image."""
+
+    array = np.asarray(image)
+    if array.size == 0:
+        raise ValueError("Cannot display an empty image")
+
+    if array.ndim == 2:
+        array = cv2.cvtColor(array, cv2.COLOR_GRAY2RGB)
+    elif array.ndim == 3:
+        channels = array.shape[2]
+        if channels == 1:
+            array = cv2.cvtColor(array[:, :, 0], cv2.COLOR_GRAY2RGB)
+        elif channels == 4:
+            array = cv2.cvtColor(array, cv2.COLOR_BGRA2RGB)
+        elif channels == 3:
+            array = cv2.cvtColor(array, cv2.COLOR_BGR2RGB)
+        else:
+            raise ValueError(f"Unsupported image channel count: {channels}")
+    else:
+        raise ValueError(f"Unsupported image shape: {array.shape}")
+
+    if array.dtype != np.uint8:
+        array = np.clip(array, 0, 255).astype(np.uint8)
+
+    return Image.fromarray(array, mode="RGB")
+
+
+def _fit_size(
+    width: int,
+    height: int,
+    max_width: int = _MAX_PREVIEW_WIDTH,
+    max_height: int = _MAX_PREVIEW_HEIGHT,
+) -> tuple[int, int]:
+    """Return an aspect-ratio-preserving size that fits inside the bounds."""
+
+    if width <= 0 or height <= 0:
+        return (1, 1)
+
+    scale = min(max_width / float(width), max_height / float(height))
+    # Small scans benefit from a little enlargement, but never stretch past 2x.
+    scale = min(scale, 2.0)
+    return (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
+
+
+def _devanagari_font(size: int, weight: str = "normal") -> ctk.CTkFont:
+    """Pick an installed Devanagari-capable family, falling back gracefully."""
+
+    candidates = (
+        "Nirmala UI",
+        "Noto Sans Devanagari",
+        "Mangal",
+        "Arial Unicode MS",
+        "Segoe UI",
+    )
+    try:
+        available = set(tkfont.families())
+    except tk.TclError:  # pragma: no cover - no display / Tk not initialised
+        available = set()
+
+    for family in candidates:
+        if family in available:
+            return ctk.CTkFont(family=family, size=size, weight=weight)
+    return ctk.CTkFont(size=size, weight=weight)
+
+
+# ---------------------------------------------------------------------------
+# Desktop application
+# ---------------------------------------------------------------------------
+
+
+class BrailleApp(ctk.CTk):
+    """Main window for the offline Braille OCR and Hindi speech workflow."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+        ctk.set_appearance_mode("System")
+
+        self.title("Hindi Bharati Braille OCR & Offline Speech")
+        self.geometry("1280x820")
+        self.minsize(1080, 720)
+
+        self.image_path: Path | None = None
+        self.last_results: (
+            tuple[DotDetectionResult, GridResult, TranslationResult, Path | None] | None
+        ) = None
+        self.last_wav: Path | None = None
+        self._original_image: np.ndarray | None = None
+        self._preview_images: dict[str, ctk.CTkImage] = {}
+        self._busy = False
+        self._has_output = False
+        self._closing = False
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._build_header()
+        self._build_status_bar()
+        self._build_main_area()
+        self._update_button_states()
+
+    # -- layout -----------------------------------------------------------
+
+    def _build_header(self) -> None:
+        header = ctk.CTkFrame(self, corner_radius=0)
+        header.pack(side="top", fill="x")
+
+        title = ctk.CTkLabel(
+            header,
+            text="Hindi Bharati Braille OCR & Offline Speech",
+            font=ctk.CTkFont(size=22, weight="bold"),
+        )
+        title.pack(anchor="w", padx=18, pady=(14, 2))
+
+        subtitle = ctk.CTkLabel(
+            header,
+            text="Load a Braille page, recognize the cells, and hear it in Hindi.",
+            font=ctk.CTkFont(size=12),
+            text_color=("#4B5563", "#9CA3AF"),
+        )
+        subtitle.pack(anchor="w", padx=18, pady=(0, 10))
+
+        controls = ctk.CTkFrame(header, fg_color="transparent")
+        controls.pack(anchor="w", padx=14, pady=(0, 10))
+
+        self.load_button = ctk.CTkButton(
+            controls,
+            text="Load Braille Image",
+            width=150,
+            command=self._choose_image,
+        )
+        self.load_button.pack(side="left", padx=4)
+
+        self.recognize_button = ctk.CTkButton(
+            controls,
+            text="Recognize & Speak",
+            width=150,
+            command=self._recognize,
+        )
+        self.recognize_button.pack(side="left", padx=4)
+
+        self.replay_button = ctk.CTkButton(
+            controls,
+            text="Replay Hindi Audio",
+            width=150,
+            command=self._replay_audio,
+        )
+        self.replay_button.pack(side="left", padx=4)
+
+        self.copy_button = ctk.CTkButton(
+            controls,
+            text="Copy Hindi Text",
+            width=140,
+            command=self._copy_text,
+        )
+        self.copy_button.pack(side="left", padx=4)
+
+        self.audio_warning_label = ctk.CTkLabel(
+            header,
+            text="",
+            anchor="w",
+            justify="left",
+            wraplength=1180,
+            text_color=_WARNING_COLOR,
+            font=ctk.CTkFont(size=12),
+        )
+        self.audio_warning_label.pack(fill="x", padx=18, pady=(0, 8))
+
+    def _build_status_bar(self) -> None:
+        status_bar = ctk.CTkFrame(self, corner_radius=0)
+        status_bar.pack(side="bottom", fill="x")
+
+        self.status_label = ctk.CTkLabel(
+            status_bar,
+            text="Ready",
+            anchor="w",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.status_label.pack(side="left", padx=16, pady=8)
+
+        self.runtime_label = ctk.CTkLabel(
+            status_bar,
+            text="Runtime: —",
+            anchor="e",
+            font=ctk.CTkFont(size=12),
+        )
+        self.runtime_label.pack(side="right", padx=16, pady=8)
+
+        self.cells_label = ctk.CTkLabel(
+            status_bar,
+            text="Cells: 0",
+            anchor="e",
+            font=ctk.CTkFont(size=12),
+        )
+        self.cells_label.pack(side="right", padx=12, pady=8)
+
+        self.dots_label = ctk.CTkLabel(
+            status_bar,
+            text="Dots: 0",
+            anchor="e",
+            font=ctk.CTkFont(size=12),
+        )
+        self.dots_label.pack(side="right", padx=12, pady=8)
+
+    def _build_main_area(self) -> None:
+        main = ctk.CTkFrame(self, fg_color="transparent")
+        main.pack(side="top", fill="both", expand=True, padx=14, pady=(10, 8))
+        main.grid_rowconfigure(0, weight=1)
+        main.grid_columnconfigure(0, weight=3)
+        main.grid_columnconfigure(1, weight=2)
+
+        self.tabs = ctk.CTkTabview(main)
+        self.tabs.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+
+        self.preview_labels: dict[str, ctk.CTkLabel] = {}
+        for name in ("Original Image", "Dot Detection", "6-Bit Grid"):
+            tab = self.tabs.add(name)
+            tab.grid_rowconfigure(0, weight=1)
+            tab.grid_columnconfigure(0, weight=1)
+            label = ctk.CTkLabel(
+                tab,
+                text=_PLACEHOLDER_TEXT,
+                font=ctk.CTkFont(size=13),
+                text_color=("#6B7280", "#9CA3AF"),
+            )
+            label.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+            self.preview_labels[name] = label
+
+        right = ctk.CTkFrame(main)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(1, weight=3)
+        right.grid_rowconfigure(3, weight=2)
+
+        output_title = ctk.CTkLabel(
+            right,
+            text="Hindi Output",
+            anchor="w",
+            font=ctk.CTkFont(size=15, weight="bold"),
+        )
+        output_title.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 4))
+
+        self.output_text = ctk.CTkTextbox(
+            right,
+            wrap="word",
+            font=_devanagari_font(24),
+            height=260,
+        )
+        self.output_text.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 10))
+        self.output_text.configure(state="disabled")
+
+        cells_title = ctk.CTkLabel(
+            right,
+            text="Reconstructed 6-bit Cells",
+            anchor="w",
+            font=ctk.CTkFont(size=15, weight="bold"),
+        )
+        cells_title.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 4))
+
+        self.cells_text = ctk.CTkTextbox(
+            right,
+            wrap="none",
+            font=ctk.CTkFont(family="Consolas", size=13),
+            height=170,
+        )
+        self.cells_text.grid(row=3, column=0, sticky="nsew", padx=12, pady=(0, 8))
+        self.cells_text.configure(state="disabled")
+
+        self.unknown_label = ctk.CTkLabel(
+            right,
+            text="Unknown cells: 0",
+            anchor="w",
+            justify="left",
+            wraplength=430,
+            font=ctk.CTkFont(size=12),
+            text_color=("#4B5563", "#9CA3AF"),
+        )
+        self.unknown_label.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 12))
+
+    # -- widget-state helpers --------------------------------------------
+
+    def _dispatch(self, callback, *args) -> None:
+        """Schedule a widget update on the Tk main thread from a worker."""
+
+        if self._closing:
+            return
+        try:
+            self.after(0, callback, *args)
+        except tk.TclError:  # pragma: no cover - window already destroyed
+            pass
+
+    def _set_status(self, text: str) -> None:
+        self.status_label.configure(text=text)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self._update_button_states()
+
+    def _update_button_states(self) -> None:
+        self.load_button.configure(state="disabled" if self._busy else "normal")
+        self.recognize_button.configure(
+            state="normal"
+            if (not self._busy and self.image_path is not None)
+            else "disabled"
+        )
+        self.replay_button.configure(
+            state="normal"
+            if (
+                not self._busy
+                and self.last_wav is not None
+                and self.last_wav.is_file()
+                and self.last_wav.stat().st_size > 0
+            )
+            else "disabled"
+        )
+        self.copy_button.configure(
+            state="normal" if (not self._busy and self._has_output) else "disabled"
+        )
+
+    def _set_textbox(self, textbox: ctk.CTkTextbox, content: str) -> None:
+        textbox.configure(state="normal")
+        textbox.delete("1.0", "end")
+        textbox.insert("1.0", content)
+        textbox.configure(state="disabled")
+
+    def _show_warning(self, message: str, *, error: bool = False) -> None:
+        color = _ERROR_COLOR if error else _WARNING_COLOR
+        self.audio_warning_label.configure(text=message, text_color=color)
+
+    def _set_counts(self, dots: int, cells: int, runtime_ms: float | None) -> None:
+        self.dots_label.configure(text=f"Dots: {dots}")
+        self.cells_label.configure(text=f"Cells: {cells}")
+        self.runtime_label.configure(
+            text=f"Runtime: {runtime_ms:.1f} ms"
+            if runtime_ms is not None
+            else "Runtime: —"
+        )
+
+    def _set_preview(self, name: str, image: np.ndarray | None) -> None:
+        label = self.preview_labels[name]
+        if image is None:
+            label.configure(image=None, text=_PLACEHOLDER_TEXT)
+            self._preview_images.pop(name, None)
+            return
+
+        try:
+            pil_image = _to_pil(image)
+        except (ValueError, cv2.error):
+            label.configure(image=None, text="Preview unavailable")
+            self._preview_images.pop(name, None)
+            return
+
+        width, height = _fit_size(*pil_image.size)
+        ctk_image = ctk.CTkImage(
+            light_image=pil_image,
+            dark_image=pil_image,
+            size=(width, height),
+        )
+        label.configure(image=ctk_image, text="")
+        # Keep a Python reference so Tk does not garbage-collect the image.
+        self._preview_images[name] = ctk_image
+
+    def _clear_results(self) -> None:
+        self.last_results = None
+        self.last_wav = None
+        self._has_output = False
+        self._set_textbox(self.output_text, "")
+        self._set_textbox(self.cells_text, "")
+        self.unknown_label.configure(text="Unknown cells: 0")
+        self._show_warning("")
+        self._set_counts(0, 0, None)
+        self._update_button_states()
+
+    # -- button actions ---------------------------------------------------
+
+    def _choose_image(self) -> None:
+        selected = filedialog_ask_image(self)
+        if not selected:
+            return
+
+        path = Path(selected)
+        try:
+            original = _read_bgr_image(path)
+        except (OSError, ValueError) as exc:
+            self._set_status(f"Error: {exc}")
+            self._show_warning(f"Could not load image: {exc}", error=True)
+            return
+
+        self.image_path = path
+        self._original_image = original
+        self._clear_results()
+        self._set_preview("Original Image", original)
+        self._set_preview("Dot Detection", None)
+        self._set_preview("6-Bit Grid", None)
+        self._set_status("Ready")
+        self._show_warning("")
+        self._update_button_states()
+
+    def _recognize(self) -> None:
+        if self.image_path is None or self._busy:
+            return
+
+        image_path = self.image_path
+        self._show_warning("")
+        self._set_status("Processing...")
+        self._set_busy(True)
+
+        worker = threading.Thread(
+            target=self._pipeline_worker,
+            args=(image_path, UI_AUDIO_PATH, UI_MODEL_PATH),
+            daemon=True,
+        )
+        worker.start()
+
+    def _pipeline_worker(
+        self,
+        image_path: Path,
+        output_wav: Path,
+        model_path: Path,
+    ) -> None:
+        """Run OCR + TTS off the Tk thread and deliver results back safely."""
+
+        started_at = time.perf_counter()
+        audio_warning = ""
+
+        try:
+            results, timings = run_pipeline_timed(
+                image_path=image_path,
+                output_wav=output_wav,
+                model_path=model_path,
+            )
+            wav_path = results[3]
+            if (
+                wav_path is None
+                or not Path(wav_path).is_file()
+                or Path(wav_path).stat().st_size <= 0
+            ):
+                wav_path = None
+                audio_warning = (
+                    "Hindi audio is unavailable: speech synthesis did not create a "
+                    "WAV file yet (the TTS module may still be a stub). OCR results "
+                    "are shown below."
+                )
+        except Exception as pipeline_exc:  # noqa: BLE001 - UI must stay alive
+            # A missing Piper model or TTS failure should not hide the OCR work.
+            try:
+                (dots_res, grid_res, text_res), ocr_timings = run_ocr_timed(image_path)
+            except Exception as ocr_exc:  # noqa: BLE001 - surfaced to the user
+                self._dispatch(self._pipeline_failed, ocr_exc)
+                return
+
+            results = (dots_res, grid_res, text_res, None)
+            timings = dict(ocr_timings)
+            timings["total_ms"] = float((time.perf_counter() - started_at) * 1000.0)
+            wav_path = None
+
+            if not Path(model_path).is_file():
+                audio_warning = (
+                    "Hindi audio is unavailable: the Piper voice model was not "
+                    f"found at {model_path}. OCR results are shown below."
+                )
+            else:
+                audio_warning = (
+                    f"Hindi audio is unavailable: {pipeline_exc}. "
+                    "OCR results are shown below."
+                )
+
+        total_ms = float(
+            timings.get(
+                "total_ms",
+                (time.perf_counter() - started_at) * 1000.0,
+            )
+        )
+        self._dispatch(
+            self._pipeline_finished,
+            results,
+            total_ms,
+            Path(wav_path) if wav_path is not None else None,
+            audio_warning,
+        )
+
+    def _pipeline_finished(
+        self,
+        results: tuple[DotDetectionResult, GridResult, TranslationResult, Path | None],
+        total_ms: float,
+        wav_path: Path | None,
+        audio_warning: str,
+    ) -> None:
+        self._set_busy(False)
+        self.last_results = results
+        self.last_wav = wav_path
+        dots_res, grid_res, text_res, _wav = results
+
+        self._set_preview("Original Image", self._original_image)
+        self._set_preview("Dot Detection", dots_res.debug_image)
+        self._set_preview("6-Bit Grid", grid_res.annotated_image)
+
+        hindi_text = text_res.hindi_text or ""
+        self._set_textbox(
+            self.output_text,
+            hindi_text if hindi_text.strip() else "(no Hindi text recognized)",
+        )
+        self._has_output = bool(hindi_text.strip())
+
+        cells = "\n".join(" ".join(line) for line in grid_res.lines)
+        self._set_textbox(
+            self.cells_text,
+            cells if cells.strip() else "(no cells reconstructed)",
+        )
+
+        unknown = list(text_res.unknown_cells)
+        if unknown:
+            preview = ", ".join(unknown[:12])
+            suffix = " ..." if len(unknown) > 12 else ""
+            self.unknown_label.configure(
+                text=f"Unknown cells: {len(unknown)}\n{preview}{suffix}"
+            )
+        else:
+            self.unknown_label.configure(text="Unknown cells: 0")
+
+        cell_count = sum(1 for line in grid_res.lines for cell in line if cell != "000000")
+        self._set_counts(len(dots_res.dots), cell_count, total_ms)
+
+        if audio_warning:
+            self._show_warning(audio_warning)
+            self._set_status("Done (audio unavailable)")
+        else:
+            self._show_warning("")
+            self._set_status("Done")
+
+        self._update_button_states()
+
+    def _pipeline_failed(self, exc: Exception) -> None:
+        self._set_busy(False)
+        self._set_status(f"Error: {exc}")
+        self._show_warning(f"Processing failed: {exc}", error=True)
+        self._update_button_states()
+
+    def _replay_audio(self) -> None:
+        wav_path = self.last_wav
+        if (
+            self._busy
+            or wav_path is None
+            or not wav_path.is_file()
+            or wav_path.stat().st_size <= 0
+        ):
+            self._show_warning(
+                "No valid Hindi WAV is available to replay. Run Recognize & Speak "
+                "after the Piper voice model and TTS module are available."
+            )
+            self._update_button_states()
+            return
+
+        self._show_warning("")
+        self._set_status("Playing audio...")
+        self._set_busy(True)
+        worker = threading.Thread(
+            target=self._play_worker,
+            args=(wav_path,),
+            daemon=True,
+        )
+        worker.start()
+
+    def _play_worker(self, wav_path: Path) -> None:
+        try:
+            play_wav(wav_path)
+        except Exception as exc:  # noqa: BLE001 - audio must never crash the app
+            self._dispatch(self._play_failed, exc)
+            return
+        self._dispatch(self._play_finished)
+
+    def _play_finished(self) -> None:
+        self._set_busy(False)
+        self._set_status("Done")
+        self._show_warning("")
+
+    def _play_failed(self, exc: Exception) -> None:
+        self._set_busy(False)
+        self._set_status(f"Error: {exc}")
+        self._show_warning(f"Could not play Hindi audio: {exc}", error=True)
+        self._update_button_states()
+
+    def _copy_text(self) -> None:
+        text = self.output_text.get("1.0", "end-1c").strip()
+        if not text:
+            self._set_status("Nothing to copy")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self._set_status("Copied Hindi text")
+
+    def _on_close(self) -> None:
+        self._closing = True
+        self.destroy()
+
+
+def _ask_image_path(app: BrailleApp) -> str:
+    """Thin dialog wrapper kept at module scope so tests can monkeypatch it."""
+
+    from tkinter import filedialog
+
+    return filedialog.askopenfilename(
+        parent=app,
+        title="Choose a Braille page image",
+        filetypes=_IMAGE_FILETYPES,
+    )
+
+
+# Public alias used by ``_choose_image``; tests may monkeypatch this symbol.
+filedialog_ask_image = _ask_image_path
 
 
 def launch_app() -> None:
     """Launch the Hindi Bharati Braille desktop application."""
-    app = ctk.CTk()
-    app.title("Hindi Bharati Braille OCR & Offline Speech")
-    app.geometry("960x640")
-    label = ctk.CTkLabel(app, text="Hindi Bharati Braille Reader — Ready")
-    label.pack(pady=40)
+
+    ctk.set_appearance_mode("System")
+    ctk.set_default_color_theme("blue")
+    app = BrailleApp()
     app.mainloop()
 
 
