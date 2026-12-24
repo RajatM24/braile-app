@@ -395,3 +395,59 @@ def test_underestimated_radius_keeps_exact_cells() -> None:
     assert result.lines == paragraph
     reconstructed = sum(1 for line in result.lines for bits in line if bits != SPACE)
     assert reconstructed == len(patterns)
+
+
+# ---------------------------------------------------------------------------
+# Physical-lattice research toggle (IEEE ablation)
+# ---------------------------------------------------------------------------
+
+
+def test_default_matches_explicit_physical_lattice_true() -> None:
+    page = [["100100", "010010", SPACE, "001001"], ["111000", "000111"]]
+    detection = _make_detection(page)
+
+    default = dots_to_cells(detection)
+    explicit = dots_to_cells(detection, use_physical_lattice=True)
+
+    assert default.lines == explicit.lines == page
+
+
+def test_naive_baseline_decodes_simple_paired_grid() -> None:
+    # Every cell in this fixture has both columns, so the textbook row/column
+    # baseline can read it without any physical pitch recovery.
+    page = [
+        ["100100", "010010", "101010"],
+        ["111111", "010101", "100100"],
+    ]
+    detection = _make_detection(page)
+
+    result = dots_to_cells(detection, use_physical_lattice=False)
+
+    assert result.lines == page
+    assert result.annotated_image.shape == detection.debug_image.shape
+
+
+def test_physical_lattice_recovers_lone_right_columns() -> None:
+    # ``000110`` raises dots 4 and 5 only, i.e. a right-column-only cell.  The
+    # naive baseline always assigns a lone column to the left and misreads it;
+    # the physical lattice uses the cell-pitch phase to place it correctly.
+    page = [
+        ["100100", "100100"],
+        ["000110", "000110"],
+    ]
+    detection = _make_detection(page)
+
+    physical = dots_to_cells(detection)
+    naive = dots_to_cells(detection, use_physical_lattice=False)
+
+    assert physical.lines == page
+    assert naive.lines != page
+
+
+def test_naive_baseline_still_renders_annotations() -> None:
+    detection = _make_detection([["100100", "010010"]])
+
+    result = dots_to_cells(detection, use_physical_lattice=False)
+
+    assert np.count_nonzero(result.annotated_image) > 0
+    assert result.annotated_image.shape == detection.debug_image.shape

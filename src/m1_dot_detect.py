@@ -32,6 +32,10 @@ Design notes
   caller cannot silently treat a typo as a blank page.  A file that exists but
   is empty or cannot be decoded still yields an empty detection, keeping the
   desktop pipeline resilient to unreadable selections.
+* **Ablation mode.** ``use_dipole_pairing=False`` replaces the adaptive
+  dual-polarity + highlight/shadow merge with a single global Otsu-threshold
+  blob baseline.  The default ``True`` path is the research mode; the flag lets
+  the desktop UI and the IEEE benchmark compare the two without code changes.
 """
 
 from __future__ import annotations
@@ -511,16 +515,82 @@ def _candidate_mask(shape: tuple[int, ...], candidates: list[_Candidate]) -> np.
     return mask
 
 
-def _select_polarity(flat: np.ndarray) -> tuple[list[_Candidate], np.ndarray]:
-    """Detect dots in both polarities and merge the valid candidates.
+def _otsu_polarity_masks(flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(dark_dots_mask, bright_dots_mask)`` from one global threshold.
 
-    Unlike a winner-takes-all selection, no polarity is thrown away: a strong
-    lighting gradient can hide dark dots on one edge while another dot only
-    appears as a highlight.  Each polarity is filtered independently, then
-    highlight/shadow twins are paired into a single full-dome detection.
+    This is the deliberately simple single-threshold baseline used when the
+    dipole-pairing research mode is disabled.  Otsu's method splits the page
+    into a foreground class and a background class; each class is tested as a
+    possible dot polarity without any per-region normalisation.
+    """
+
+    _, bright = cv2.threshold(
+        flat, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+    dark = cv2.bitwise_not(bright)
+    kernel = np.ones((2, 2), dtype=np.uint8)
+    return (
+        cv2.morphologyEx(dark, cv2.MORPH_OPEN, kernel),
+        cv2.morphologyEx(bright, cv2.MORPH_OPEN, kernel),
+    )
+
+
+def _baseline_candidates(
+    flat: np.ndarray, gate: float
+) -> tuple[list[_Candidate], np.ndarray]:
+    """Single-threshold blob baseline (no highlight/shadow dipole pairing).
+
+    Both Otsu classes are examined because the page may be dark-on-light or
+    light-on-dark.  The polarity that yields more round, consensus-sized blobs
+    wins; ties keep the dark class (the common printed/embossed photograph).
+    """
+
+    masks = _otsu_polarity_masks(flat)
+    per_polarity: list[list[_Candidate]] = []
+
+    for dark, mask in zip((True, False), masks):
+        candidates = _contour_candidates(mask, flat, gate, dark)
+        candidates = _filter_by_consensus(candidates)
+        candidates = [_refine_centre(candidate, mask) for candidate in candidates]
+        per_polarity.append(candidates)
+
+    dark_candidates, bright_candidates = per_polarity
+    if len(bright_candidates) > len(dark_candidates):
+        chosen = bright_candidates
+    else:
+        chosen = dark_candidates
+
+    if not chosen:
+        fallback = _hough_candidates(flat, gate)
+        if fallback:
+            chosen = fallback
+
+    chosen = _deduplicate(chosen)
+    return chosen, _candidate_mask(flat.shape, chosen)
+
+
+def _select_polarity(
+    flat: np.ndarray, use_dipole_pairing: bool = True
+) -> tuple[list[_Candidate], np.ndarray]:
+    """Detect dots and optionally merge highlight/shadow dipole twins.
+
+    With ``use_dipole_pairing=True`` (the default research mode) both
+    polarities are thresholded adaptively and their valid circular candidates
+    are *merged*: a strong lighting gradient can hide dark dots on one edge
+    while another dot only appears as a highlight, and a raised dome can show
+    up as a bright highlight plus a dark shadow.  Twins are paired into one
+    full-dome detection.
+
+    With ``use_dipole_pairing=False`` a simpler single global Otsu threshold is
+    applied to each class and no pairing is attempted.  The flag exists so the
+    desktop UI and the IEEE ablation study can compare the two cleanly.
     """
 
     gate = _contrast_gate(flat)
+
+    if not use_dipole_pairing:
+        return _baseline_candidates(flat, gate)
+
     masks = _polarity_masks(flat)
     per_polarity: list[list[_Candidate]] = []
 
@@ -663,7 +733,7 @@ def _rotate_image(gray: np.ndarray, angle: float) -> np.ndarray:
 
 
 def _render_debug(gray: np.ndarray, candidates: list[_Candidate]) -> np.ndarray:
-    """Draw detected dots on a colour copy of the processed page."""
+    """Draw one crisp circle per detected dot on the processed page."""
 
     debug = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
     for candidate in candidates:
@@ -672,16 +742,8 @@ def _render_debug(gray: np.ndarray, candidates: list[_Candidate]) -> np.ndarray:
             debug,
             centre,
             max(2, int(round(candidate.radius)) + 2),
-            (0, 200, 0),
+            (0, 220, 0),
             1,
-        )
-        cv2.drawMarker(
-            debug,
-            centre,
-            (0, 0, 255),
-            markerType=cv2.MARKER_CROSS,
-            markerSize=max(3, int(round(candidate.radius))),
-            thickness=1,
         )
     return debug
 
@@ -691,11 +753,17 @@ def _render_debug(gray: np.ndarray, candidates: list[_Candidate]) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
-def detect_dots(image_path: Path) -> DotDetectionResult:
+def detect_dots(
+    image_path: Path, use_dipole_pairing: bool = True
+) -> DotDetectionResult:
     """Detect raised Braille dots from an image file.
 
     Args:
         image_path: Path to a photo or scan of an embossed Braille page.
+        use_dipole_pairing: When ``True`` (default) highlights and shadows of
+            the same embossed dot are paired into one full-dome detection and
+            both polarities are merged.  When ``False`` a simple single global
+            Otsu threshold blob baseline is used instead (ablation mode).
 
     Returns:
         A :class:`~src.contracts.DotDetectionResult` whose ``dots`` are
@@ -731,7 +799,7 @@ def detect_dots(image_path: Path) -> DotDetectionResult:
         )
 
     flat = _flatten_illumination(gray)
-    candidates, mask = _select_polarity(flat)
+    candidates, mask = _select_polarity(flat, use_dipole_pairing)
 
     angle = (
         _estimate_skew(mask)
@@ -741,7 +809,7 @@ def detect_dots(image_path: Path) -> DotDetectionResult:
     if angle != 0.0:
         gray = _rotate_image(gray, angle)
         flat = _flatten_illumination(gray)
-        candidates, mask = _select_polarity(flat)
+        candidates, mask = _select_polarity(flat, use_dipole_pairing)
 
     candidates = _deduplicate(candidates)
 

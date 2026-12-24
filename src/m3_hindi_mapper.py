@@ -1,10 +1,10 @@
-"""Bharati Braille (Hindi / Devanagari) 6-bit cell decoder.
+"""Bharati Braille (Hindi), English and Russian 6-bit cell decoder.
 
 Turns the per-line cell lists produced by ``src/m2_grid_cells.py`` into
-UTF-8 Devanagari text.  The mapping follows the national Bharati Braille
-standard for Hindi (the charts in UNESCO *World Braille Usage* / IS 5017)
-and the project-wide cell convention documented in ``AGENTS.md``: six
-characters ``"0"``/``"1"`` in standard dot order
+UTF-8 text.  The default ``language="hi"`` path follows the national Bharati
+Braille standard for Hindi (the charts in UNESCO *World Braille Usage* /
+IS 5017) and the project-wide cell convention documented in ``AGENTS.md``:
+six characters ``"0"``/``"1"`` in standard dot order
 
     position : 1 2 3 4 5 6
     layout   : 1 4
@@ -12,6 +12,23 @@ characters ``"0"``/``"1"`` in standard dot order
                3 6
 
 so ``"100000"`` raises dot 1 and ``"000000"`` is a word space.
+
+Multi-language support
+----------------------
+``bits_to_hindi(..., language=...)`` selects a built-in mapping table:
+
+* ``"hi"`` (default) -- Bharati Braille Hindi Grade 1, with the full
+  Devanagari state machine and 1-bit orthographic corrector described below.
+* ``"en"`` -- standard English Grade 1 Braille (``en-us-g1``): letters
+  ``a``-``z``, digits after the number sign ``⠼``, dot-6 capital indicator,
+  basic punctuation and spaces.
+* ``"ru"`` -- standard Russian Grade 1 Braille (``ru-litbrl`` / Angelina
+  Dataset): the 33 Cyrillic letters including ``ё``, digits, capital
+  indicator, basic punctuation and spaces.
+
+A caller may also pass ``custom_table={cell: text}`` to decode with an
+arbitrary 6-bit dictionary; it takes precedence over the built-in table for
+the selected language.  Unknown language codes raise :class:`ValueError`.
 
 Why a state machine?
 --------------------
@@ -48,6 +65,17 @@ resolves them as follows:
 * ``⠲`` is both the danda and the Braille full stop, so it is emitted as
   "।".  A literal "." is produced for the decimal point ``⠨`` inside
   numeric mode, and ``⠲⠲`` is emitted as the double danda "॥".
+
+Error correction
+----------------
+``bits_to_hindi(grid, enable_correction=True)`` adds a conservative
+orthographic corrector.  It is consulted only when a cell is unknown or when a
+valid cell sits in an illegal context (for example a bare candrabindu/anusvara
+or a dangling halant with no base consonant).  It generates the six
+Hamming-distance-1 neighbours, scores them with the current Devanagari state,
+and applies a repair only when exactly one candidate is both valid and
+grammatical.  Ambiguous repairs are never guessed: the original cell stays in
+``unknown_cells``.  Clean text decodes identically with the flag on or off.
 """
 
 from src.contracts import GridResult, TranslationResult
@@ -224,6 +252,250 @@ PUNCTUATION: dict[str, str] = {
 
 
 # ---------------------------------------------------------------------------
+# English Grade 1 (en-us-g1) and Russian Grade 1 (ru-litbrl) tables
+# ---------------------------------------------------------------------------
+# Both alphabets use the international 6-bit assignments.  Digits are the
+# a-j cells after the shared number sign ⠼ (``NUMBER_SIGN``), and dot 6 is
+# the capital indicator.
+CAPITAL_SIGN = _cell(6)             # ⠠ capitalises the next letter
+
+ENGLISH_LETTERS: dict[str, str] = {
+    _cell(1): "a",
+    _cell(1, 2): "b",
+    _cell(1, 4): "c",
+    _cell(1, 4, 5): "d",
+    _cell(1, 5): "e",
+    _cell(1, 2, 4): "f",
+    _cell(1, 2, 4, 5): "g",
+    _cell(1, 2, 5): "h",
+    _cell(2, 4): "i",
+    _cell(2, 4, 5): "j",
+    _cell(1, 3): "k",
+    _cell(1, 2, 3): "l",
+    _cell(1, 3, 4): "m",
+    _cell(1, 3, 4, 5): "n",
+    _cell(1, 3, 5): "o",
+    _cell(1, 2, 3, 4): "p",
+    _cell(1, 2, 3, 4, 5): "q",
+    _cell(1, 2, 3, 5): "r",
+    _cell(2, 3, 4): "s",
+    _cell(2, 3, 4, 5): "t",
+    _cell(1, 3, 6): "u",
+    _cell(1, 2, 3, 6): "v",
+    _cell(2, 4, 5, 6): "w",
+    _cell(1, 3, 4, 6): "x",
+    _cell(1, 3, 4, 5, 6): "y",
+    _cell(1, 3, 5, 6): "z",
+}
+
+RUSSIAN_LETTERS: dict[str, str] = {
+    _cell(1): "а",
+    _cell(1, 2): "б",
+    _cell(2, 4, 5, 6): "в",
+    _cell(1, 2, 4, 5): "г",
+    _cell(1, 4, 5): "д",
+    _cell(1, 5): "е",
+    _cell(1, 6): "ё",
+    _cell(2, 4, 5): "ж",
+    _cell(1, 3, 5, 6): "з",
+    _cell(2, 4): "и",
+    _cell(1, 2, 3, 4, 6): "й",
+    _cell(1, 3): "к",
+    _cell(1, 2, 3): "л",
+    _cell(1, 3, 4): "м",
+    _cell(1, 3, 4, 5): "н",
+    _cell(1, 3, 5): "о",
+    _cell(1, 2, 3, 4): "п",
+    _cell(1, 2, 3, 5): "р",
+    _cell(2, 3, 4): "с",
+    _cell(2, 3, 4, 5): "т",
+    _cell(1, 3, 6): "у",
+    _cell(1, 2, 4): "ф",
+    _cell(1, 2, 5): "х",
+    _cell(1, 4): "ц",
+    _cell(1, 2, 3, 4, 5): "ч",
+    _cell(1, 5, 6): "ш",
+    _cell(1, 3, 4, 6): "щ",
+    _cell(1, 2, 3, 5, 6): "ъ",
+    _cell(2, 3, 4, 6): "ы",
+    _cell(2, 3, 4, 5, 6): "ь",
+    _cell(2, 4, 6): "э",
+    _cell(1, 2, 5, 6): "ю",
+    _cell(1, 2, 4, 6): "я",
+}
+
+# Basic punctuation shared by the English and Russian Grade 1 tables.
+ALPHABETIC_PUNCTUATION: dict[str, str] = {
+    _cell(2, 5, 6): ".",    # ⠲ full stop
+    _cell(2): ",",          # ⠂ comma
+    _cell(2, 3, 6): "?",    # ⠦ question mark
+    _cell(2, 3, 5): "!",    # ⠖ exclamation mark
+    _cell(3, 6): "-",       # ⠤ hyphen
+    _cell(3): "'",          # ⠄ apostrophe
+}
+
+_SUPPORTED_LANGUAGES = frozenset({"hi", "en", "ru"})
+
+
+
+# ---------------------------------------------------------------------------
+# Conservative 1-bit Hamming-distance error correction
+# ---------------------------------------------------------------------------
+# Every 6-bit pattern that the decoder can legitimately produce.  Correction
+# candidates must belong to this set, so a "repair" can never invent a cell
+# that the Bharati Braille tables do not define.
+_ALL_VALID_CELLS: frozenset[str] = frozenset(
+    {
+        *INDEPENDENT_VOWELS,
+        *MATRAS,
+        *CONSONANTS,
+        *DIGITS,
+        *PUNCTUATION,
+        SPACE,
+        HALANT,
+        ANUSVARA,
+        VISARGA,
+        CHANDRABINDU,
+        POINTING,
+        NUMBER_SIGN,
+        DECIMAL_POINT,
+        DANDA,
+    }
+)
+
+_PREFIX_VOWEL_FOLLOWERS: frozenset[str] = frozenset(
+    following for (_prefix, following) in PREFIX_VOWELS
+)
+_PREFIX_CONSONANT_FOLLOWERS: frozenset[str] = frozenset(
+    following for (_prefix, following) in PREFIX_CONSONANTS
+)
+
+
+def _hamming_neighbours(cell: str) -> list[str]:
+    """Return all 6-bit patterns exactly one bit away from ``cell``."""
+
+    neighbours: list[str] = []
+    for position in range(6):
+        flipped = "1" if cell[position] == "0" else "0"
+        neighbours.append(cell[:position] + flipped + cell[position + 1 :])
+    return neighbours
+
+
+def _unique_valid_neighbour(cell: str, valid_cells: frozenset[str]) -> str | None:
+    """Return the only Hamming-1 neighbour in ``valid_cells``, or ``None``."""
+
+    matches = [
+        candidate
+        for candidate in _hamming_neighbours(cell)
+        if candidate in valid_cells
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _context_score(
+    cell: str,
+    *,
+    after_consonant: bool,
+    word_start: bool,
+    numeric: bool,
+    following: str | None,
+) -> int | None:
+    """Score how grammatical ``cell`` is in the current decoder context.
+
+    ``None`` means the cell cannot legally appear here at all.  Higher scores
+    are stronger fits.  The scorer is intentionally coarse: it only models the
+    Devanagari categories the state machine actually distinguishes
+    (consonants, independent vowels/matras, halant, nasal signs, numeric mode
+    and punctuation).
+    """
+
+    if numeric and cell in DIGITS:
+        return 4
+    if cell in CONSONANTS:
+        return 3
+    if cell == VOWEL_A:
+        return 3
+    if cell in MATRAS:
+        return 3 if after_consonant else 2
+    if cell == HALANT:
+        if after_consonant:
+            return 3
+        if following is not None and (
+            following in CONSONANTS
+            or following in _PREFIX_CONSONANT_FOLLOWERS
+        ):
+            return 2
+        return None
+    # Vowel cells double as independent letters at a word boundary, so they
+    # are legal there.  Only a bare combining sign with no base consonant
+    # (anusvara / candrabindu / visarga) is illegal at a word start.
+    if cell in (ANUSVARA, CHANDRABINDU, VISARGA):
+        return 2 if (after_consonant or not word_start) else 1
+    if cell == POINTING:
+        if following is not None and (
+            following in _PREFIX_VOWEL_FOLLOWERS
+            or following in _PREFIX_CONSONANT_FOLLOWERS
+        ):
+            return 2
+        return None
+    if cell == NUMBER_SIGN:
+        if word_start and following in DIGITS:
+            return 3
+        return 1
+    if cell == DECIMAL_POINT:
+        return 3 if numeric else None
+    if cell in DIGITS:
+        return 1
+    if cell == DANDA or cell in PUNCTUATION:
+        return 1
+    return None
+
+
+def _correct_cell(
+    cell: str,
+    *,
+    after_consonant: bool,
+    word_start: bool,
+    numeric: bool,
+    following: str | None,
+) -> str | None:
+    """Return a single unambiguous 1-bit repair for ``cell``, or ``None``.
+
+    A repair is accepted only when exactly one Hamming-distance-1 candidate is
+    both valid Bharati Braille and legal in the current context, and it scores
+    above punctuation.  Ambiguous or two-bit-away cases are never guessed, so
+    the caller keeps the original cell in ``unknown_cells``.
+    """
+
+    if len(cell) != 6 or any(bit not in "01" for bit in cell):
+        return None
+
+    best_score = -1
+    winners: list[str] = []
+    for candidate in _hamming_neighbours(cell):
+        if candidate not in _ALL_VALID_CELLS:
+            continue
+        score = _context_score(
+            candidate,
+            after_consonant=after_consonant,
+            word_start=word_start,
+            numeric=numeric,
+            following=following,
+        )
+        if score is None:
+            continue
+        if score > best_score:
+            best_score = score
+            winners = [candidate]
+        elif score == best_score:
+            winners.append(candidate)
+
+    if best_score < 2 or len(winners) != 1:
+        return None
+    return winners[0]
+
+
+# ---------------------------------------------------------------------------
 # Line decoder
 # ---------------------------------------------------------------------------
 class _LineDecoder:
@@ -243,19 +515,54 @@ class _LineDecoder:
     __slots__ = (
         "_out",
         "_unknown",
+        "_enable_correction",
+        "_corrected_indices",
         "after_consonant",
         "pending_virama",
         "numeric",
         "word_start",
     )
 
-    def __init__(self, unknown: list[str]) -> None:
+    def __init__(self, unknown: list[str], enable_correction: bool = True) -> None:
         self._out: list[str] = []
         self._unknown = unknown
+        self._enable_correction = enable_correction
+        self._corrected_indices: set[int] = set()
         self.after_consonant = False
         self.pending_virama = False
         self.numeric = False
         self.word_start = True
+
+    # -- error correction -------------------------------------------------
+    def _try_correction(
+        self,
+        items: list[object],
+        index: int,
+        cell: str,
+        following: str | None,
+    ) -> bool:
+        """Replace ``items[index]`` with a unique 1-bit repair when safe.
+
+        Returns ``True`` when the cell was repaired.  The caller then re-runs
+        the main loop at the same index so the repaired cell is decoded with
+        the normal state machine.
+        """
+
+        if not self._enable_correction or index in self._corrected_indices:
+            return False
+
+        self._corrected_indices.add(index)
+        candidate = _correct_cell(
+            cell,
+            after_consonant=self.after_consonant,
+            word_start=self.word_start,
+            numeric=self.numeric,
+            following=following,
+        )
+        if candidate is None or candidate == cell:
+            return False
+        items[index] = candidate
+        return True
 
     # -- output helpers ---------------------------------------------------
     def _write(self, text: str) -> None:
@@ -359,6 +666,11 @@ class _LineDecoder:
                     self._out.append(VIRAMA)   # postfix: स + ्
                     self.after_consonant = False
                 else:
+                    following = peek(1)
+                    # A prefix virama is only legal when a consonant follows.
+                    if following is None or following not in CONSONANTS:
+                        if self._try_correction(items, index, cell, following):
+                            continue
                     self.pending_virama = True  # prefix: ⠈⠎ = स्
                 self.word_start = False
                 index += 1
@@ -391,20 +703,31 @@ class _LineDecoder:
                         index += 2
                         continue
                 if cell == VISARGA:
+                    if self.word_start and not self.after_consonant:
+                        if self._try_correction(items, index, cell, peek(1)):
+                            continue
                     self._write_coda("ः")
                     index += 1
                     continue
                 # dangling pointing prefix
+                if self._try_correction(items, index, cell, peek(1)):
+                    continue
                 self._unknown.append(cell)
                 index += 1
                 continue
 
             # ---- 6. codas: anusvara / candrabindu ----------------------
             if cell == ANUSVARA:
+                if self.word_start and not self.after_consonant:
+                    if self._try_correction(items, index, cell, peek(1)):
+                        continue
                 self._write_coda("ं")
                 index += 1
                 continue
             if cell == CHANDRABINDU:
+                if self.word_start and not self.after_consonant:
+                    if self._try_correction(items, index, cell, peek(1)):
+                        continue
                 self._write_coda("ँ")
                 index += 1
                 continue
@@ -450,6 +773,8 @@ class _LineDecoder:
                 continue
 
             # ---- 10. anything else is an unknown (but valid) cell ------
+            if self._try_correction(items, index, cell, peek(1)):
+                continue
             self._unknown.append(cell)
             index += 1
 
@@ -457,16 +782,286 @@ class _LineDecoder:
 
 
 # ---------------------------------------------------------------------------
+# Alphabetic Grade 1 decoders (English / Russian) and custom tables
+# ---------------------------------------------------------------------------
+class _AlphabeticLineDecoder:
+    """Decode one line with a letter/punctuation table and numeric state.
+
+    English and Russian Grade 1 Braille share the same structural rules:
+    letters map directly to cells, the number sign ``⠼`` switches the
+    following a-j cells to digits, and the dot-6 capital sign upper-cases the
+    next letter.  Only the letter and punctuation tables differ.
+    """
+
+    __slots__ = (
+        "_out",
+        "_unknown",
+        "_enable_correction",
+        "_corrected_indices",
+        "_letters",
+        "_punctuation",
+        "_valid_cells",
+        "numeric",
+        "capitalize_next",
+    )
+
+    def __init__(
+        self,
+        unknown: list[str],
+        enable_correction: bool,
+        letters: dict[str, str],
+        punctuation: dict[str, str],
+    ) -> None:
+        self._out: list[str] = []
+        self._unknown = unknown
+        self._enable_correction = enable_correction
+        self._corrected_indices: set[int] = set()
+        self._letters = letters
+        self._punctuation = punctuation
+        self._valid_cells = frozenset({*letters, *punctuation})
+        self.numeric = False
+        self.capitalize_next = False
+
+    def _try_correction(
+        self,
+        items: list[object],
+        index: int,
+        cell: str,
+    ) -> bool:
+        """Replace an unknown cell with its unique 1-bit valid neighbour."""
+
+        if not self._enable_correction or index in self._corrected_indices:
+            return False
+
+        self._corrected_indices.add(index)
+        candidate = _unique_valid_neighbour(cell, self._valid_cells)
+        if candidate is None or candidate == cell:
+            return False
+        items[index] = candidate
+        return True
+
+    def decode(self, cells: object) -> str:
+        """Decode one line of cells into text."""
+
+        try:
+            items = list(cells)  # type: ignore[arg-type]
+        except TypeError:        # defensive: a bare string is one cell list
+            items = [cells]
+
+        count = len(items)
+        index = 0
+
+        while index < count:
+            raw = items[index]
+            cell = raw if isinstance(raw, str) else str(raw)
+
+            if not _is_cell(cell):
+                self._unknown.append(cell)
+                index += 1
+                continue
+
+            # ---- numeric mode ------------------------------------------
+            if self.numeric:
+                if cell == SPACE:
+                    self._out.append(" ")
+                    self.numeric = False
+                    self.capitalize_next = False
+                    index += 1
+                    continue
+                digit = DIGITS.get(cell)
+                if digit is not None:
+                    self._out.append(digit)
+                    index += 1
+                    continue
+                self.numeric = False  # any other cell ends the number run
+
+            # ---- word space --------------------------------------------
+            if cell == SPACE:
+                self._out.append(" ")
+                self.numeric = False
+                self.capitalize_next = False
+                index += 1
+                continue
+
+            # ---- number sign -------------------------------------------
+            if cell == NUMBER_SIGN:
+                self.numeric = True
+                self.capitalize_next = False
+                index += 1
+                continue
+
+            # ---- capital indicator -------------------------------------
+            if cell == CAPITAL_SIGN:
+                self.capitalize_next = True
+                index += 1
+                continue
+
+            # ---- letters -----------------------------------------------
+            letter = self._letters.get(cell)
+            if letter is not None:
+                self._out.append(
+                    letter.upper() if self.capitalize_next else letter
+                )
+                self.capitalize_next = False
+                index += 1
+                continue
+
+            # ---- punctuation -------------------------------------------
+            mark = self._punctuation.get(cell)
+            if mark is not None:
+                self._out.append(mark)
+                self.capitalize_next = False
+                index += 1
+                continue
+
+            # ---- unknown but well-formed cell: try a safe repair --------
+            if self._try_correction(items, index, cell):
+                continue
+            self._unknown.append(cell)
+            index += 1
+
+        return "".join(self._out)
+
+
+class _TableLineDecoder:
+    """Decode one line with a caller-supplied ``{cell: text}`` table."""
+
+    __slots__ = ("_out", "_unknown", "_table")
+
+    def __init__(self, unknown: list[str], table: dict[str, str]) -> None:
+        self._out: list[str] = []
+        self._unknown = unknown
+        self._table = table
+
+    def decode(self, cells: object) -> str:
+        """Decode one line of cells using the custom table literally."""
+
+        try:
+            items = list(cells)  # type: ignore[arg-type]
+        except TypeError:        # defensive: a bare string is one cell list
+            items = [cells]
+
+        for raw in items:
+            cell = raw if isinstance(raw, str) else str(raw)
+
+            if not _is_cell(cell):
+                self._unknown.append(cell)
+                continue
+
+            text = self._table.get(cell)
+            if text is not None:
+                self._out.append(text)
+            elif cell == SPACE:
+                # The project-wide word-space contract applies even when the
+                # custom table does not mention "000000".
+                self._out.append(" ")
+            else:
+                self._unknown.append(cell)
+
+        return "".join(self._out)
+
+
+# ---------------------------------------------------------------------------
 # Public entry point (signature locked by src/contracts.py)
 # ---------------------------------------------------------------------------
-def bits_to_hindi(grid: GridResult) -> TranslationResult:
-    """Convert 6-bit Bharati Braille cell lines into UTF-8 Devanagari text."""
+def _normalise_language(language: object) -> str:
+    """Validate and canonicalise a built-in language code."""
+
+    if not isinstance(language, str):
+        raise ValueError(
+            "Unsupported language code: "
+            f"{language!r}. Supported: 'hi', 'en', 'ru'."
+        )
+    code = language.strip().lower()
+    if code not in _SUPPORTED_LANGUAGES:
+        raise ValueError(
+            f"Unsupported language code: {language!r}. "
+            "Supported: 'hi', 'en', 'ru'."
+        )
+    return code
+
+
+def _prepare_custom_table(custom_table: object) -> dict[str, str]:
+    """Validate a caller-supplied ``{6-bit cell: text}`` mapping."""
+
+    if not isinstance(custom_table, dict):
+        raise TypeError(
+            "custom_table must be a dict mapping 6-bit cells to strings, "
+            f"got {type(custom_table).__name__}"
+        )
+
+    prepared: dict[str, str] = {}
+    for key, value in custom_table.items():
+        if not _is_cell(key):
+            raise ValueError(
+                "custom_table keys must be 6-bit '0'/'1' strings, "
+                f"got {key!r}"
+            )
+        if not isinstance(value, str):
+            raise ValueError(
+                "custom_table values must be strings, "
+                f"got {value!r} for cell {key!r}"
+            )
+        prepared[key] = value
+    return prepared
+
+
+def bits_to_hindi(
+    grid: GridResult,
+    enable_correction: bool = True,
+    language: str = "hi",
+    custom_table: dict[str, str] | None = None,
+) -> TranslationResult:
+    """Convert 6-bit Braille cell lines into UTF-8 text.
+
+    Args:
+        grid: Cell lines produced by :func:`src.m2_grid_cells.dots_to_cells`.
+        enable_correction: When ``True`` (default) apply the conservative
+            1-bit Hamming-distance orthographic corrector to unknown cells and
+            illegal sequences.  When ``False`` decode exactly what is present,
+            reporting every unmapped cell in ``unknown_cells`` (ablation mode).
+            Clean, uncorrupted text is identical under both settings.  For
+            ``"en"`` / ``"ru"`` an unknown cell is repaired only when exactly
+            one Hamming-1 neighbour is a valid symbol in that language.
+        language: Built-in table to use: ``"hi"`` (default, Bharati Braille
+            Hindi Grade 1), ``"en"`` (English Grade 1) or ``"ru"`` (Russian
+            Grade 1).  Any other value raises :class:`ValueError`.
+        custom_table: Optional ``{6-bit cell: text}`` mapping.  When given it
+            overrides the built-in table for ``language`` and decodes cells
+            literally; unmapped cells are reported in ``unknown_cells``.
+
+    Returns:
+        :class:`TranslationResult` whose ``hindi_text`` holds the decoded text
+        for the selected language.
+    """
+
+    code = _normalise_language(language)
+    table = (
+        _prepare_custom_table(custom_table)
+        if custom_table is not None
+        else None
+    )
+
     unknown: list[str] = []
     lines = getattr(grid, "lines", None) or []
 
     decoded_lines: list[str] = []
     for line in lines:
-        decoded_lines.append(_LineDecoder(unknown).decode(line or []))
+        # Each line gets a fresh decoder while sharing the unknown-cell log.
+        decoder: _LineDecoder | _AlphabeticLineDecoder | _TableLineDecoder
+        if table is not None:
+            decoder = _TableLineDecoder(unknown, table)
+        elif code == "hi":
+            decoder = _LineDecoder(unknown, enable_correction)
+        elif code == "en":
+            decoder = _AlphabeticLineDecoder(
+                unknown, enable_correction, ENGLISH_LETTERS, ALPHABETIC_PUNCTUATION
+            )
+        else:
+            decoder = _AlphabeticLineDecoder(
+                unknown, enable_correction, RUSSIAN_LETTERS, ALPHABETIC_PUNCTUATION
+            )
+        decoded_lines.append(decoder.decode(line or []))
 
     return TranslationResult(
         hindi_text="\n".join(decoded_lines),

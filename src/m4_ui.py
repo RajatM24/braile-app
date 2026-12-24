@@ -1,12 +1,18 @@
-"""Module 4: offline CustomTkinter desktop app for Hindi Braille OCR + TTS.
+"""Module 4: offline CustomTkinter desktop app for Hindi Braille OCR.
 
 The module is deliberately import-safe: importing :mod:`src.m4_ui` only loads
 libraries and helper functions.  A Tk window is created exclusively when
 :func:`launch_app` is called, which keeps headless pytest runs clean.
 
+The three IEEE ablation toggles (m1 dipole pairing, m2 physical lattice, m3
+1-bit autocorrect) and the language selector (Hindi / English / Russian
+Grade 1) are exposed in the header.  Audio/TTS is currently on hold, so OCR
+runs through ``run_pipeline(..., skip_tts=True)`` and the playback button
+stays disabled.
+
 Threading model
 ---------------
-OCR/TTS and audio playback can take seconds, so they run in daemon
+OCR (and, later, TTS/audio playback) can take seconds, so it runs in daemon
 ``threading.Thread`` workers.  Workers never touch Tk widgets directly; every
 widget update is marshalled back to the Tk main loop with ``after(0, ...)``.
 """
@@ -25,23 +31,14 @@ import numpy as np
 from PIL import Image
 
 from src.contracts import (
-    DEFAULT_MODEL_PATH,
     DotDetectionResult,
     GridResult,
     TranslationResult,
 )
 from src.m5_tts import play_wav
-from src.pipeline import run_ocr_timed, run_pipeline_timed
+from src.pipeline import run_pipeline
 
 __all__ = ["BrailleApp", "launch_app"]
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-UI_MODEL_PATH = (
-    DEFAULT_MODEL_PATH
-    if DEFAULT_MODEL_PATH.is_absolute()
-    else PROJECT_ROOT / DEFAULT_MODEL_PATH
-)
-UI_AUDIO_PATH = PROJECT_ROOT / "tmp" / "output.wav"
 
 _IMAGE_FILETYPES = [
     ("Braille images", "*.png *.jpg *.jpeg *.bmp"),
@@ -56,6 +53,18 @@ _MAX_PREVIEW_HEIGHT = 500
 _PLACEHOLDER_TEXT = "No image loaded"
 _WARNING_COLOR = ("#B45309", "#FBBF24")
 _ERROR_COLOR = ("#B91C1C", "#F87171")
+
+_LANGUAGE_LABELS = (
+    "Hindi (Bharati)",
+    "English (Grade 1)",
+    "Russian (Grade 1)",
+)
+_LANGUAGE_CODES = {
+    "Hindi (Bharati)": "hi",
+    "English (Grade 1)": "en",
+    "Russian (Grade 1)": "ru",
+}
+_DEFAULT_LANGUAGE_LABEL = _LANGUAGE_LABELS[0]
 
 
 # ---------------------------------------------------------------------------
@@ -197,14 +206,14 @@ class BrailleApp(ctk.CTk):
 
         subtitle = ctk.CTkLabel(
             header,
-            text="Load a Braille page, recognize the cells, and hear it in Hindi.",
+            text="Load a Braille page and recognize text in the selected language.",
             font=ctk.CTkFont(size=12),
             text_color=("#4B5563", "#9CA3AF"),
         )
         subtitle.pack(anchor="w", padx=18, pady=(0, 10))
 
         controls = ctk.CTkFrame(header, fg_color="transparent")
-        controls.pack(anchor="w", padx=14, pady=(0, 10))
+        controls.pack(anchor="w", padx=14, pady=(0, 6))
 
         self.load_button = ctk.CTkButton(
             controls,
@@ -216,7 +225,7 @@ class BrailleApp(ctk.CTk):
 
         self.recognize_button = ctk.CTkButton(
             controls,
-            text="Recognize & Speak",
+            text="Recognize Text",
             width=150,
             command=self._recognize,
         )
@@ -224,19 +233,22 @@ class BrailleApp(ctk.CTk):
 
         self.replay_button = ctk.CTkButton(
             controls,
-            text="Replay Hindi Audio",
+            text="Audio (On Hold)",
             width=150,
             command=self._replay_audio,
+            state="disabled",
         )
         self.replay_button.pack(side="left", padx=4)
 
         self.copy_button = ctk.CTkButton(
             controls,
-            text="Copy Hindi Text",
+            text="Copy Text",
             width=140,
             command=self._copy_text,
         )
         self.copy_button.pack(side="left", padx=4)
+
+        self._build_settings(header)
 
         self.audio_warning_label = ctk.CTkLabel(
             header,
@@ -248,6 +260,80 @@ class BrailleApp(ctk.CTk):
             font=ctk.CTkFont(size=12),
         )
         self.audio_warning_label.pack(fill="x", padx=18, pady=(0, 8))
+
+    def _build_settings(self, parent: ctk.CTkFrame) -> None:
+        """Build the compact IEEE ablation toggle panel."""
+
+        settings = ctk.CTkFrame(parent, fg_color=("#E5E7EB", "#1F2937"))
+        settings.pack(anchor="w", fill="x", padx=14, pady=(0, 8))
+        settings.grid_columnconfigure(0, weight=1)
+        settings.grid_columnconfigure(1, weight=1)
+
+        title = ctk.CTkLabel(
+            settings,
+            text="Algorithm Settings (IEEE Ablation Toggles)",
+            anchor="w",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        title.grid(
+            row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(8, 2)
+        )
+
+        self.dipole_var = ctk.BooleanVar(value=True)
+        self.dipole_checkbox = ctk.CTkCheckBox(
+            settings,
+            text="Dipole Highlight/Shadow Pairing (m1)",
+            variable=self.dipole_var,
+            font=ctk.CTkFont(size=12),
+        )
+        self.dipole_checkbox.grid(
+            row=1, column=0, sticky="w", padx=12, pady=(2, 2)
+        )
+
+        self.lattice_var = ctk.BooleanVar(value=True)
+        self.lattice_checkbox = ctk.CTkCheckBox(
+            settings,
+            text="Physical-Pitch Lattice Grid (m2)",
+            variable=self.lattice_var,
+            font=ctk.CTkFont(size=12),
+        )
+        self.lattice_checkbox.grid(
+            row=1, column=1, sticky="w", padx=12, pady=(2, 2)
+        )
+
+        self.correction_var = ctk.BooleanVar(value=True)
+        self.correction_checkbox = ctk.CTkCheckBox(
+            settings,
+            text="1-Bit Hindi Context Autocorrect (m3)",
+            variable=self.correction_var,
+            font=ctk.CTkFont(size=12),
+        )
+        self.correction_checkbox.grid(
+            row=2, column=0, sticky="w", padx=12, pady=(2, 10)
+        )
+
+        language_row = ctk.CTkFrame(settings, fg_color="transparent")
+        language_row.grid(
+            row=2, column=1, sticky="w", padx=12, pady=(2, 10)
+        )
+
+        language_label = ctk.CTkLabel(
+            language_row,
+            text="Language:",
+            font=ctk.CTkFont(size=12),
+        )
+        language_label.pack(side="left", padx=(0, 6))
+
+        self.language_var = tk.StringVar(value=_DEFAULT_LANGUAGE_LABEL)
+        self.language_menu = ctk.CTkOptionMenu(
+            language_row,
+            values=list(_LANGUAGE_LABELS),
+            variable=self.language_var,
+            width=190,
+            font=ctk.CTkFont(size=12),
+            dropdown_font=ctk.CTkFont(size=12),
+        )
+        self.language_menu.pack(side="left")
 
     def _build_status_bar(self) -> None:
         status_bar = ctk.CTkFrame(self, corner_radius=0)
@@ -317,7 +403,7 @@ class BrailleApp(ctk.CTk):
 
         output_title = ctk.CTkLabel(
             right,
-            text="Hindi Output",
+            text="Recognized Output",
             anchor="w",
             font=ctk.CTkFont(size=15, weight="bold"),
         )
@@ -386,16 +472,7 @@ class BrailleApp(ctk.CTk):
             if (not self._busy and self.image_path is not None)
             else "disabled"
         )
-        self.replay_button.configure(
-            state="normal"
-            if (
-                not self._busy
-                and self.last_wav is not None
-                and self.last_wav.is_file()
-                and self.last_wav.stat().st_size > 0
-            )
-            else "disabled"
-        )
+        self.replay_button.configure(state="disabled")
         self.copy_button.configure(
             state="normal" if (not self._busy and self._has_output) else "disabled"
         )
@@ -484,13 +561,20 @@ class BrailleApp(ctk.CTk):
             return
 
         image_path = self.image_path
+        language = _LANGUAGE_CODES.get(self.language_var.get(), "hi")
+        options: dict[str, object] = {
+            "use_dipole_pairing": bool(self.dipole_var.get()),
+            "use_physical_lattice": bool(self.lattice_var.get()),
+            "enable_correction": bool(self.correction_var.get()),
+            "language": language,
+        }
         self._show_warning("")
         self._set_status("Processing...")
         self._set_busy(True)
 
         worker = threading.Thread(
             target=self._pipeline_worker,
-            args=(image_path, UI_AUDIO_PATH, UI_MODEL_PATH),
+            args=(image_path, options),
             daemon=True,
         )
         worker.start()
@@ -498,73 +582,40 @@ class BrailleApp(ctk.CTk):
     def _pipeline_worker(
         self,
         image_path: Path,
-        output_wav: Path,
-        model_path: Path,
+        options: dict[str, object],
     ) -> None:
-        """Run OCR + TTS off the Tk thread and deliver results back safely."""
+        """Run OCR with the selected toggles off the Tk thread.
+
+        Audio is currently on hold, so ``skip_tts=True`` keeps the app fully
+        usable without a Piper voice model on disk.
+        """
 
         started_at = time.perf_counter()
-        audio_warning = ""
 
         try:
-            results, timings = run_pipeline_timed(
+            results = run_pipeline(
                 image_path=image_path,
-                output_wav=output_wav,
-                model_path=model_path,
+                skip_tts=True,
+                **options,
             )
-            wav_path = results[3]
-            if (
-                wav_path is None
-                or not Path(wav_path).is_file()
-                or Path(wav_path).stat().st_size <= 0
-            ):
-                wav_path = None
-                audio_warning = (
-                    "Hindi audio is unavailable: speech synthesis did not create a "
-                    "WAV file yet (the TTS module may still be a stub). OCR results "
-                    "are shown below."
-                )
         except Exception as pipeline_exc:  # noqa: BLE001 - UI must stay alive
-            # A missing Piper model or TTS failure should not hide the OCR work.
-            try:
-                (dots_res, grid_res, text_res), ocr_timings = run_ocr_timed(image_path)
-            except Exception as ocr_exc:  # noqa: BLE001 - surfaced to the user
-                self._dispatch(self._pipeline_failed, ocr_exc)
-                return
+            self._dispatch(self._pipeline_failed, pipeline_exc)
+            return
 
-            results = (dots_res, grid_res, text_res, None)
-            timings = dict(ocr_timings)
-            timings["total_ms"] = float((time.perf_counter() - started_at) * 1000.0)
-            wav_path = None
-
-            if not Path(model_path).is_file():
-                audio_warning = (
-                    "Hindi audio is unavailable: the Piper voice model was not "
-                    f"found at {model_path}. OCR results are shown below."
-                )
-            else:
-                audio_warning = (
-                    f"Hindi audio is unavailable: {pipeline_exc}. "
-                    "OCR results are shown below."
-                )
-
-        total_ms = float(
-            timings.get(
-                "total_ms",
-                (time.perf_counter() - started_at) * 1000.0,
-            )
-        )
+        total_ms = float((time.perf_counter() - started_at) * 1000.0)
         self._dispatch(
             self._pipeline_finished,
             results,
             total_ms,
-            Path(wav_path) if wav_path is not None else None,
-            audio_warning,
+            None,
+            "",
         )
 
     def _pipeline_finished(
         self,
-        results: tuple[DotDetectionResult, GridResult, TranslationResult, Path | None],
+        results: tuple[
+            DotDetectionResult, GridResult, TranslationResult, Path | None
+        ],
         total_ms: float,
         wav_path: Path | None,
         audio_warning: str,
@@ -581,7 +632,7 @@ class BrailleApp(ctk.CTk):
         hindi_text = text_res.hindi_text or ""
         self._set_textbox(
             self.output_text,
-            hindi_text if hindi_text.strip() else "(no Hindi text recognized)",
+            hindi_text if hindi_text.strip() else "(no text recognized)",
         )
         self._has_output = bool(hindi_text.strip())
 
@@ -628,8 +679,7 @@ class BrailleApp(ctk.CTk):
             or wav_path.stat().st_size <= 0
         ):
             self._show_warning(
-                "No valid Hindi WAV is available to replay. Run Recognize & Speak "
-                "after the Piper voice model and TTS module are available."
+                "Hindi audio is currently on hold. OCR results are shown below."
             )
             self._update_button_states()
             return
@@ -670,7 +720,7 @@ class BrailleApp(ctk.CTk):
             return
         self.clipboard_clear()
         self.clipboard_append(text)
-        self._set_status("Copied Hindi text")
+        self._set_status("Copied text")
 
     def _on_close(self) -> None:
         self._closing = True
