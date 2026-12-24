@@ -135,6 +135,20 @@ def _fit_size(
     return (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
 
 
+def _clear_tk_label_image(label: ctk.CTkLabel) -> None:
+    """Clear the underlying tkinter image option of a CustomTkinter label.
+
+    ``CTkLabel.configure(image=None)`` does not clear the inner
+    ``tkinter.Label`` image reference.  If the old ``CTkImage`` is then
+    garbage-collected, Tk destroys its ``pyimageN`` while the label still
+    points at it, and the next configure call raises ``TclError``.
+    """
+
+    inner_label = getattr(label, "_label", None)
+    if inner_label is not None:
+        inner_label.configure(image="")
+
+
 def _devanagari_font(size: int, weight: str = "normal") -> ctk.CTkFont:
     """Pick an installed Devanagari-capable family, falling back gracefully."""
 
@@ -500,6 +514,7 @@ class BrailleApp(ctk.CTk):
         label = self.preview_labels[name]
         if image is None:
             label.configure(image=None, text=_PLACEHOLDER_TEXT)
+            _clear_tk_label_image(label)
             self._preview_images.pop(name, None)
             return
 
@@ -507,6 +522,7 @@ class BrailleApp(ctk.CTk):
             pil_image = _to_pil(image)
         except (ValueError, cv2.error):
             label.configure(image=None, text="Preview unavailable")
+            _clear_tk_label_image(label)
             self._preview_images.pop(name, None)
             return
 
@@ -516,7 +532,10 @@ class BrailleApp(ctk.CTk):
             dark_image=pil_image,
             size=(width, height),
         )
-        label.configure(image=ctk_image, text="")
+        # Configure the image first and keep the previous CTkImage alive in
+        # ``_preview_images`` until the label has switched to the new Tk photo.
+        label.configure(image=ctk_image)
+        label.configure(text="")
         # Keep a Python reference so Tk does not garbage-collect the image.
         self._preview_images[name] = ctk_image
 
