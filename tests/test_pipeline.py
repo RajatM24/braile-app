@@ -168,8 +168,23 @@ def test_run_pipeline_delegates_to_timed_helper(
         image_path: Path,
         output_wav: Path = Path("tmp/output.wav"),
         model_path: Path = DEFAULT_MODEL_PATH,
-    ) -> tuple[tuple[DotDetectionResult, GridResult, TranslationResult, Path], dict[str, float]]:
+        use_dipole_pairing: bool = True,
+        use_physical_lattice: bool = True,
+        enable_correction: bool = True,
+        skip_tts: bool = False,
+        language: str = "hi",
+    ) -> tuple[
+        tuple[DotDetectionResult, GridResult, TranslationResult, Path],
+        dict[str, float],
+    ]:
         observed["args"] = (Path(image_path), Path(output_wav), Path(model_path))
+        observed["flags"] = (
+            use_dipole_pairing,
+            use_physical_lattice,
+            enable_correction,
+            skip_tts,
+        )
+        observed["language"] = language
         return expected, {
             "m1_ms": 1.0,
             "m2_ms": 2.0,
@@ -184,10 +199,17 @@ def test_run_pipeline_delegates_to_timed_helper(
         image_path,
         output_wav=output_wav,
         model_path=model_path,
+        use_dipole_pairing=False,
+        use_physical_lattice=False,
+        enable_correction=False,
+        skip_tts=True,
+        language="en",
     )
 
     assert result is expected
     assert observed["args"] == (image_path, output_wav, model_path)
+    assert observed["flags"] == (False, False, False, True)
+    assert observed["language"] == "en"
 
 
 # ---------------------------------------------------------------------------
@@ -217,26 +239,33 @@ def test_missing_image_raises_file_not_found(
         )
 
 
-def test_missing_model_raises_file_not_found(
+def test_missing_model_skips_tts_instead_of_raising(
     tmp_path: Path,
-    fake_speak: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     image_path = _write_blank_image(tmp_path / "page.png")
     missing_model = tmp_path / "missing-voice.onnx"
 
-    with pytest.raises(FileNotFoundError, match="Piper voice model"):
-        pipeline.run_pipeline(
-            image_path,
-            output_wav=tmp_path / "out.wav",
-            model_path=missing_model,
-        )
+    def explode(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("speak_hindi must not run when the model is missing")
 
-    with pytest.raises(FileNotFoundError, match="Piper voice model"):
-        pipeline.run_pipeline_timed(
-            image_path,
-            output_wav=tmp_path / "out.wav",
-            model_path=missing_model,
-        )
+    monkeypatch.setattr(pipeline, "speak_hindi", explode)
+
+    result = pipeline.run_pipeline(
+        image_path,
+        output_wav=tmp_path / "out.wav",
+        model_path=missing_model,
+    )
+    assert len(result) == 4
+    assert result[3] is None
+
+    (results, timings) = pipeline.run_pipeline_timed(
+        image_path,
+        output_wav=tmp_path / "timed.wav",
+        model_path=missing_model,
+    )
+    assert results[3] is None
+    assert timings["m5_ms"] == 0.0
 
 
 def test_output_directory_is_created_before_tts(
@@ -319,16 +348,24 @@ def test_run_pipeline_wires_stages_in_contract_order(
     text = TranslationResult(hindi_text="क", unknown_cells=["111111"])
     calls: list[tuple[object, ...]] = []
 
-    def fake_detect_dots(path: Path) -> DotDetectionResult:
-        calls.append(("m1", Path(path)))
+    def fake_detect_dots(
+        path: Path, use_dipole_pairing: bool = True
+    ) -> DotDetectionResult:
+        calls.append(("m1", Path(path), use_dipole_pairing))
         return dots
 
-    def fake_dots_to_cells(detection: DotDetectionResult) -> GridResult:
-        calls.append(("m2", detection))
+    def fake_dots_to_cells(
+        detection: DotDetectionResult, use_physical_lattice: bool = True
+    ) -> GridResult:
+        calls.append(("m2", detection, use_physical_lattice))
         return grid
 
-    def fake_bits_to_hindi(grid_result: GridResult) -> TranslationResult:
-        calls.append(("m3", grid_result))
+    def fake_bits_to_hindi(
+        grid_result: GridResult,
+        enable_correction: bool = True,
+        language: str = "hi",
+    ) -> TranslationResult:
+        calls.append(("m3", grid_result, enable_correction, language))
         return text
 
     def fake_speak(
@@ -350,12 +387,21 @@ def test_run_pipeline_wires_stages_in_contract_order(
         image_path,
         output_wav=output_wav,
         model_path=model_path,
+        use_dipole_pairing=False,
+        use_physical_lattice=False,
+        enable_correction=False,
+        skip_tts=False,
+        language="ru",
     )
 
     assert [call[0] for call in calls] == ["m1", "m2", "m3", "m5"]
     assert calls[0][1] == image_path
+    assert calls[0][2] is False
     assert calls[1][1] is dots
+    assert calls[1][2] is False
     assert calls[2][1] is grid
+    assert calls[2][2] is False
+    assert calls[2][3] == "ru"
     assert calls[3][1] == "क"
     assert calls[3][2] == output_wav
     assert calls[3][3] == model_path
@@ -364,6 +410,401 @@ def test_run_pipeline_wires_stages_in_contract_order(
     assert result[1] is grid
     assert result[2] is text
     assert result[3] == output_wav
+
+
+# ---------------------------------------------------------------------------
+# End-to-end synthetic embossed pages (m1 -> m2 -> m3)
+# ---------------------------------------------------------------------------
+
+SPACE = "000000"
+_DOT_SPACING = 20.0
+_DOT_RADIUS = 6.0
+_MARGIN = 60.0
+
+
+def _cell(*dots: int) -> str:
+    """Build a 6-bit cell from standard Braille dot numbers (1-6)."""
+
+    bits = ["0"] * 6
+    for dot in dots:
+        bits[dot - 1] = "1"
+    return "".join(bits)
+
+
+def _layout_dots(
+    lines: list[list[str]],
+    *,
+    spacing: float = _DOT_SPACING,
+    margin: float = _MARGIN,
+) -> list[tuple[float, float]]:
+    """Return the physical dot centres for a page of 6-bit cells."""
+
+    cell_pitch = 2.5 * spacing
+    line_pitch = (10.0 / 2.4) * spacing
+    dots: list[tuple[float, float]] = []
+    for line_index, line in enumerate(lines):
+        line_y = margin + line_index * line_pitch
+        for token_index, bits in enumerate(line):
+            if bits == SPACE:
+                continue
+            cell_x = margin + token_index * cell_pitch
+            for bit_index, bit in enumerate(bits):
+                if bit != "1":
+                    continue
+                column, row = divmod(bit_index, 3)
+                dots.append(
+                    (cell_x + column * spacing, line_y + row * spacing)
+                )
+    return dots
+
+
+def _render_braille_page(
+    path: Path,
+    lines: list[list[str]],
+    *,
+    angle: float = 0.0,
+    noise: float = 0.0,
+    gradient: float = 0.0,
+    seed: int = 0,
+    drop: tuple[float, float] | None = None,
+) -> Path:
+    """Render a deterministic synthetic Braille page and save it as PNG."""
+
+    radius = _DOT_RADIUS
+    spacing = _DOT_SPACING
+    dots = _layout_dots(lines, spacing=spacing)
+    if drop is not None:
+        dots = [
+            point
+            for point in dots
+            if (point[0] - drop[0]) ** 2 + (point[1] - drop[1]) ** 2 > 1.0
+        ]
+
+    content_right = max((x for x, _ in dots), default=0.0)
+    content_bottom = max((y for _, y in dots), default=0.0)
+    width = int(max(440, content_right + 4.0 * radius + 20.0))
+    height = int(max(340, content_bottom + 4.0 * radius + 20.0))
+
+    background = 235.0
+    canvas = np.full((height, width), background, dtype=np.float32)
+    if gradient:
+        ramp = np.linspace(0.0, gradient, width, dtype=np.float32)
+        canvas += ramp[np.newaxis, :]
+
+    for x, y in dots:
+        cv2.circle(
+            canvas,
+            (int(round(x)), int(round(y))),
+            int(round(radius)),
+            45.0,
+            -1,
+            lineType=cv2.LINE_AA,
+        )
+
+    canvas = cv2.GaussianBlur(canvas, (0, 0), sigmaX=1.0, sigmaY=1.0)
+    if noise > 0.0:
+        rng = np.random.default_rng(seed)
+        canvas += rng.normal(0.0, noise, canvas.shape).astype(np.float32)
+    canvas = np.clip(canvas, 0.0, 255.0).astype(np.uint8)
+
+    if angle:
+        centre = ((width - 1) / 2.0, (height - 1) / 2.0)
+        matrix = cv2.getRotationMatrix2D(centre, angle, 1.0)
+        canvas = cv2.warpAffine(
+            canvas,
+            matrix,
+            (width, height),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=background,
+        )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ok, buffer = cv2.imencode(".png", canvas)
+    assert ok, "failed to encode synthetic Braille page"
+    path.write_bytes(buffer.tobytes())
+    return path
+
+
+_NAMASTE = [
+    _cell(1, 3, 4, 5), _cell(1, 3, 4), _cell(2, 3, 4),
+    _cell(4), _cell(2, 3, 4, 5), _cell(1, 5),
+]
+_BHARAT = [_cell(4, 5), _cell(3, 4, 5), _cell(1, 2, 3, 5), _cell(2, 3, 4, 5)]
+_HINDI = [
+    _cell(1, 2, 5), _cell(2, 4), _cell(1, 3, 4, 5),
+    _cell(4), _cell(1, 4, 5), _cell(3, 5),
+]
+_AMAR = [_cell(1), _cell(1, 3, 4), _cell(1, 2, 3, 5)]
+_KITAB = [
+    _cell(1, 3), _cell(2, 4), _cell(2, 3, 4, 5), _cell(3, 4, 5), _cell(1, 2),
+]
+_KOYAL = [_cell(1, 3), _cell(1, 3, 5), _cell(1, 3, 4, 5, 6), _cell(1, 2, 3)]
+
+
+@pytest.mark.parametrize(
+    ("page", "expected_text", "render_options"),
+    [
+        (
+            [_NAMASTE + [SPACE] + _BHARAT],
+            "नमस्ते भारत",
+            {"angle": 3.0, "noise": 4.0, "gradient": 15.0, "seed": 9},
+        ),
+        (
+            [_HINDI + [SPACE] + _AMAR + [SPACE] + _KITAB + [SPACE] + _KOYAL],
+            "हिन्दी अमर किताब कोयल",
+            {"angle": -3.0, "noise": 3.0, "gradient": 20.0, "seed": 4},
+        ),
+    ],
+)
+def test_pipeline_decodes_synthetic_embossed_pages(
+    tmp_path: Path,
+    fake_speak: dict[str, object],
+    page: list[list[str]],
+    expected_text: str,
+    render_options: dict[str, object],
+) -> None:
+    image_path = _render_braille_page(
+        tmp_path / "embossed.png", page, **render_options
+    )
+    model_path = _write_fake_model(tmp_path)
+    output_wav = tmp_path / "embossed.wav"
+
+    dots, grid, text, wav = pipeline.run_pipeline(
+        image_path,
+        output_wav=output_wav,
+        model_path=model_path,
+    )
+
+    assert dots.dots
+    assert grid.lines == page
+    assert text.hindi_text == expected_text
+    assert text.unknown_cells == []
+    assert wav == output_wav and output_wav.is_file()
+    assert fake_speak["hindi_text"] == expected_text
+
+
+def test_pipeline_recovers_one_bit_shadow_dropped_cell(
+    tmp_path: Path,
+    fake_speak: dict[str, object],
+) -> None:
+    # क (dots 1+3) loses dot 1, so its cell becomes the bare candrabindu ⠄.
+    page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
+    image_path = _render_braille_page(
+        tmp_path / "shadow-drop.png", page, drop=(_MARGIN, _MARGIN)
+    )
+    model_path = _write_fake_model(tmp_path)
+
+    dots, grid, text, _ = pipeline.run_pipeline(
+        image_path,
+        output_wav=tmp_path / "shadow-drop.wav",
+        model_path=model_path,
+    )
+
+    assert grid.lines == [[_cell(3), _cell(1, 3, 4), _cell(1, 2, 3)]]
+    assert text.hindi_text == "कमल"
+    assert text.unknown_cells == []
+
+    # The ablation path must decode the corrupted cell literally.
+    baseline = pipeline.bits_to_hindi(grid, enable_correction=False)
+    assert baseline.hindi_text == "ँमल"
+
+
+def test_pipeline_baseline_toggles_decode_clean_page(
+    tmp_path: Path,
+    fake_speak: dict[str, object],
+) -> None:
+    page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
+    image_path = _render_braille_page(tmp_path / "baseline.png", page)
+    model_path = _write_fake_model(tmp_path)
+
+    detection = pipeline.detect_dots(image_path, use_dipole_pairing=False)
+    grid = pipeline.dots_to_cells(detection, use_physical_lattice=False)
+    text = pipeline.bits_to_hindi(grid, enable_correction=False)
+
+    assert grid.lines == page
+    assert text.hindi_text == "कमल"
+    assert text.unknown_cells == []
+
+
+# ---------------------------------------------------------------------------
+# Pluggable language tables through the pipeline
+# ---------------------------------------------------------------------------
+
+
+def test_pipeline_decodes_english_grade1_page(tmp_path: Path) -> None:
+    page = [
+        [
+            _cell(6),  # capital indicator
+            _cell(1, 2, 5),  # h
+            _cell(1, 5),  # e
+            _cell(1, 2, 3),  # l
+            _cell(1, 2, 3),  # l
+            _cell(1, 3, 5),  # o
+        ]
+    ]
+    image_path = _render_braille_page(tmp_path / "english.png", page)
+
+    dots, grid, text, wav = pipeline.run_pipeline(
+        image_path,
+        output_wav=tmp_path / "english.wav",
+        model_path=tmp_path / "missing-voice.onnx",
+        skip_tts=True,
+        language="en",
+    )
+
+    assert dots.dots
+    assert grid.lines == page
+    assert text.hindi_text == "Hello"
+    assert text.unknown_cells == []
+    assert wav is None
+
+
+def test_pipeline_decodes_russian_grade1_page(tmp_path: Path) -> None:
+    page = [
+        [
+            _cell(6),  # capital indicator
+            _cell(1, 2, 3, 4),  # п
+            _cell(1, 2, 3, 5),  # р
+            _cell(2, 4),  # и
+            _cell(2, 4, 5, 6),  # в
+            _cell(1, 5),  # е
+            _cell(2, 3, 4, 5),  # т
+        ]
+    ]
+    image_path = _render_braille_page(tmp_path / "russian.png", page)
+
+    dots, grid, text, wav = pipeline.run_pipeline(
+        image_path,
+        output_wav=tmp_path / "russian.wav",
+        model_path=tmp_path / "missing-voice.onnx",
+        skip_tts=True,
+        language="ru",
+    )
+
+    assert dots.dots
+    assert grid.lines == page
+    assert text.hindi_text == "Привет"
+    assert text.unknown_cells == []
+    assert wav is None
+
+
+def test_pipeline_decodes_english_numbers(tmp_path: Path) -> None:
+    page = [[_cell(3, 4, 5, 6), _cell(1), _cell(1, 2), _cell(1, 4)]]
+    image_path = _render_braille_page(tmp_path / "numbers.png", page)
+
+    _, grid, text, _ = pipeline.run_pipeline(
+        image_path,
+        output_wav=tmp_path / "numbers.wav",
+        model_path=tmp_path / "missing-voice.onnx",
+        skip_tts=True,
+        language="en",
+    )
+
+    assert grid.lines == page
+    assert text.hindi_text == "123"
+
+
+def test_pipeline_bits_to_hindi_accepts_custom_table() -> None:
+    grid = GridResult(
+        lines=[[_cell(1), _cell(1, 2), SPACE, _cell(1, 4)]],
+        annotated_image=np.zeros((2, 2, 3), dtype=np.uint8),
+    )
+
+    result = pipeline.bits_to_hindi(
+        grid,
+        custom_table={_cell(1): "A", _cell(1, 2): "B", _cell(1, 4): "C"},
+    )
+
+    assert result.hindi_text == "AB C"
+    assert result.unknown_cells == []
+
+
+def test_pipeline_rejects_unsupported_language(tmp_path: Path) -> None:
+    page = [[_cell(1, 3)]]
+    image_path = _render_braille_page(tmp_path / "bad-language.png", page)
+
+    with pytest.raises(ValueError, match="Unsupported language"):
+        pipeline.run_pipeline(
+            image_path,
+            output_wav=tmp_path / "bad-language.wav",
+            model_path=tmp_path / "missing-voice.onnx",
+            skip_tts=True,
+            language="fr",
+        )
+
+
+# ---------------------------------------------------------------------------
+# OCR-only mode (audio on hold)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {
+            "use_dipole_pairing": True,
+            "use_physical_lattice": True,
+            "enable_correction": True,
+        },
+        {
+            "use_dipole_pairing": False,
+            "use_physical_lattice": False,
+            "enable_correction": False,
+        },
+    ],
+)
+def test_run_pipeline_skip_tts_succeeds_for_both_algorithm_modes(
+    tmp_path: Path,
+    flags: dict[str, bool],
+) -> None:
+    page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
+    image_path = _render_braille_page(tmp_path / "skip-tts.png", page)
+    output_wav = tmp_path / "skip-tts.wav"
+    missing_model = tmp_path / "missing-voice.onnx"
+
+    result = pipeline.run_pipeline(
+        image_path,
+        output_wav=output_wav,
+        model_path=missing_model,
+        skip_tts=True,
+        **flags,
+    )
+
+    dots, grid, text, wav = result
+    assert isinstance(dots, DotDetectionResult)
+    assert isinstance(grid, GridResult)
+    assert isinstance(text, TranslationResult)
+    assert wav is None
+    assert not output_wav.exists()
+    assert grid.lines == page
+    assert text.hindi_text == "कमल"
+    assert text.unknown_cells == []
+
+
+def test_skip_tts_never_calls_speech_even_with_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
+    image_path = _render_braille_page(tmp_path / "skip-model.png", page)
+    model_path = _write_fake_model(tmp_path)
+
+    def explode(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("speak_hindi must not run when skip_tts=True")
+
+    monkeypatch.setattr(pipeline, "speak_hindi", explode)
+
+    (results, timings) = pipeline.run_pipeline_timed(
+        image_path,
+        output_wav=tmp_path / "skip-model.wav",
+        model_path=model_path,
+        skip_tts=True,
+    )
+
+    assert results[3] is None
+    assert timings["m5_ms"] == 0.0
+
 
 
 # ---------------------------------------------------------------------------

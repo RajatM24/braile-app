@@ -549,3 +549,51 @@ def test_multiline_round_trip_with_word_space(tmp_path: Path) -> None:
     grid = dots_to_cells(detection)
 
     assert grid.lines == page
+
+
+# ---------------------------------------------------------------------------
+# Dipole-pairing research toggle (IEEE ablation)
+# ---------------------------------------------------------------------------
+
+
+def test_default_matches_explicit_dipole_pairing_true(tmp_path: Path) -> None:
+    page = [["101010", "010101", "001111", "100001"]]
+    gray, _ = _render(page, noise=3.0, seed=2)
+    path = _save_png(tmp_path / "default-toggle.png", gray)
+
+    default = detect_dots(path)
+    explicit = detect_dots(path, use_dipole_pairing=True)
+
+    assert default.dots == explicit.dots
+    assert default.avg_radius == pytest.approx(explicit.avg_radius)
+
+
+def test_single_threshold_baseline_detects_simple_dots(tmp_path: Path) -> None:
+    page = [["100000", "010000", "001000", "000100", "000010", "000001"]]
+    gray, dots = _render(page)
+
+    result = detect_dots(
+        _save_png(tmp_path / "baseline.png", gray),
+        use_dipole_pairing=False,
+    )
+
+    _assert_all_matched(dots, result.dots, tolerance=2.5)
+    assert result.avg_radius == pytest.approx(DOT_RADIUS, abs=1.5)
+
+
+def test_both_modes_recover_embossed_dipole_centres(tmp_path: Path) -> None:
+    # Each dot is a bright highlight plus a dark shadow offset by one lobe.
+    gray, dots = _render_directional(
+        [["101010", "010101"]], noise=3.0, seed=5
+    )
+    path = _save_png(tmp_path / "embossed-toggle.png", gray)
+
+    default = detect_dots(path)
+    baseline = detect_dots(path, use_dipole_pairing=False)
+
+    _assert_all_matched(dots, default.dots, tolerance=2.5)
+    # The baseline is simpler and does not merge the two lobes, so its centres
+    # are biased toward whichever lobe is segmented.  It must still find exactly
+    # one blob per physical dot rather than double-counting.
+    assert len(baseline.dots) == len(dots)
+    assert default.avg_radius > 1.4 * 6.0

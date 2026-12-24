@@ -1,9 +1,16 @@
 """End-to-end orchestration for the Hindi Bharati Braille project.
 
-The public entry point is :func:`run_pipeline`, which chains the four
-teammate modules:
+The public entry point is :func:`run_pipeline`.  It chains the three OCR
+stages and then optionally synthesises speech:
 
-``m1_dot_detect`` -> ``m2_grid_cells`` -> ``m3_hindi_mapper`` -> ``m5_tts``
+``m1_dot_detect`` -> ``m2_grid_cells`` -> ``m3_hindi_mapper`` -> [``m5_tts``]
+
+Audio is optional: callers can pass ``skip_tts=True`` (the desktop UI does
+this while audio is on hold) or simply omit a Piper voice model.  OCR and
+decoding still run in both cases and the WAV entry is ``None``.
+
+The decoder language is selectable through ``language=``: ``"hi"`` (default
+Bharati Hindi), ``"en"`` (English Grade 1) and ``"ru"`` (Russian Grade 1).
 
 This module intentionally contains no UI code.  It only knows about files and
 the dataclasses from :mod:`src.contracts`, so the desktop application and any
@@ -32,7 +39,9 @@ __all__ = [
     "run_pipeline_timed",
 ]
 
-PipelineResult = tuple[DotDetectionResult, GridResult, TranslationResult, Path]
+PipelineResult = tuple[
+    DotDetectionResult, GridResult, TranslationResult, Path | None
+]
 TimingDict = dict[str, float]
 
 
@@ -62,16 +71,33 @@ def _elapsed_ms(started_at: float) -> float:
 
 def run_ocr_timed(
     image_path: Path,
+    *,
+    use_dipole_pairing: bool = True,
+    use_physical_lattice: bool = True,
+    enable_correction: bool = True,
+    language: str = "hi",
 ) -> tuple[
     tuple[DotDetectionResult, GridResult, TranslationResult],
     TimingDict,
 ]:
     """Run only the three OCR stages and return their timings.
 
-    This helper is used by :func:`run_pipeline_timed` and by the desktop app as
-    a graceful fallback when speech synthesis is unavailable.  It validates
-    the image path and raises :class:`FileNotFoundError` if the file is
-    missing, matching :func:`src.m1_dot_detect.detect_dots`.
+    This helper is used by :func:`run_pipeline_timed` for OCR-only work, so
+    callers that need stage timings never duplicate pipeline logic.  It
+    validates the image path and raises :class:`FileNotFoundError` if the file
+    is missing, matching :func:`src.m1_dot_detect.detect_dots`.
+
+    Args:
+        image_path: Photo or scan of an embossed Braille page.
+        use_dipole_pairing: Forwarded to
+            :func:`src.m1_dot_detect.detect_dots`.
+        use_physical_lattice: Forwarded to
+            :func:`src.m2_grid_cells.dots_to_cells`.
+        enable_correction: Forwarded to
+            :func:`src.m3_hindi_mapper.bits_to_hindi`.
+        language: Braille language table forwarded to
+            :func:`src.m3_hindi_mapper.bits_to_hindi`.  ``"hi"`` (default),
+            ``"en"`` and ``"ru"`` are supported.
 
     Returns:
         A ``(results, timings)`` pair where ``results`` contains the dot,
@@ -83,15 +109,21 @@ def run_ocr_timed(
     _require_file(source, "Braille image")
 
     m1_started = time.perf_counter()
-    dots_res = detect_dots(source)
+    dots_res = detect_dots(source, use_dipole_pairing=use_dipole_pairing)
     m1_ms = _elapsed_ms(m1_started)
 
     m2_started = time.perf_counter()
-    grid_res = dots_to_cells(dots_res)
+    grid_res = dots_to_cells(
+        dots_res, use_physical_lattice=use_physical_lattice
+    )
     m2_ms = _elapsed_ms(m2_started)
 
     m3_started = time.perf_counter()
-    text_res = bits_to_hindi(grid_res)
+    text_res = bits_to_hindi(
+        grid_res,
+        enable_correction=enable_correction,
+        language=language,
+    )
     m3_ms = _elapsed_ms(m3_started)
 
     timings: TimingDict = {
@@ -106,6 +138,11 @@ def run_pipeline_timed(
     image_path: Path,
     output_wav: Path = Path("tmp/output.wav"),
     model_path: Path = DEFAULT_MODEL_PATH,
+    use_dipole_pairing: bool = True,
+    use_physical_lattice: bool = True,
+    enable_correction: bool = True,
+    skip_tts: bool = False,
+    language: str = "hi",
 ) -> tuple[PipelineResult, TimingDict]:
     """Run the full pipeline and return its results together with timings.
 
@@ -114,17 +151,32 @@ def run_pipeline_timed(
         output_wav: Destination WAV file.  Parent directories are created
             automatically before speech synthesis is attempted.
         model_path: Piper voice model used for offline Hindi speech.
+        use_dipole_pairing: Forwarded to
+            :func:`src.m1_dot_detect.detect_dots`.
+        use_physical_lattice: Forwarded to
+            :func:`src.m2_grid_cells.dots_to_cells`.
+        enable_correction: Forwarded to
+            :func:`src.m3_hindi_mapper.bits_to_hindi`.
+        skip_tts: When ``True`` the audio stage is skipped entirely.  OCR and
+            decoding still run, and the returned WAV path is ``None``.
+            The audio stage is also skipped automatically when the Piper voice
+            model is not present on disk, so OCR works standalone.
+        language: Braille language table forwarded to
+            :func:`src.m3_hindi_mapper.bits_to_hindi`.  ``"hi"`` (default),
+            ``"en"`` and ``"ru"`` are supported.
 
     Returns:
         ``((dots_res, grid_res, text_res, wav_path), timings)``.  The timing
         dictionary always contains ``m1_ms``, ``m2_ms``, ``m3_ms``,
         ``m5_ms`` and ``total_ms`` as non-negative floats in milliseconds.
+        ``wav_path`` is ``None`` whenever the TTS stage is skipped.
 
     Raises:
-        FileNotFoundError: If the image or Piper model path is missing (or is
-            not a regular file).
-        RuntimeError: If speech synthesis fails, with the original exception
-            chained so callers still get a readable cause.
+        FileNotFoundError: If the image path is missing (or is not a regular
+            file).
+        ValueError: If ``language`` is not a supported code.
+        RuntimeError: If speech synthesis was requested and failed, with the
+            original exception chained so callers still get a readable cause.
     """
 
     source = _as_path(image_path, "image_path")
@@ -132,26 +184,38 @@ def run_pipeline_timed(
     model = _as_path(model_path, "model_path")
 
     _require_file(source, "Braille image")
-    _require_file(model, "Piper voice model")
 
     pipeline_started = time.perf_counter()
 
-    (dots_res, grid_res, text_res), timings = run_ocr_timed(source)
+    (dots_res, grid_res, text_res), timings = run_ocr_timed(
+        source,
+        use_dipole_pairing=use_dipole_pairing,
+        use_physical_lattice=use_physical_lattice,
+        enable_correction=enable_correction,
+        language=language,
+    )
 
-    # The TTS module may be a stub during development, but it still receives a
-    # guaranteed-to-exist destination directory.
-    wav_target.parent.mkdir(parents=True, exist_ok=True)
+    # Audio/TTS is optional: the UI currently runs OCR-only while the Piper
+    # voice model is on hold.  A missing model is not an error, it simply means
+    # there is no WAV to return.
+    tts_available = (not skip_tts) and model.is_file()
+    if not tts_available:
+        m5_ms = 0.0
+        result_wav: Path | None = None
+    else:
+        # The TTS module may still be a stub during development, but it always
+        # receives a guaranteed-to-exist destination directory.
+        wav_target.parent.mkdir(parents=True, exist_ok=True)
 
-    m5_started = time.perf_counter()
-    try:
-        wav_path = speak_hindi(text_res.hindi_text, wav_target, model)
-    except Exception as exc:  # noqa: BLE001 - surfaced with context below
-        raise RuntimeError(
-            f"Hindi speech synthesis failed for {wav_target}: {exc}"
-        ) from exc
-    m5_ms = _elapsed_ms(m5_started)
-
-    result_wav = _as_path(wav_path, "speech output")
+        m5_started = time.perf_counter()
+        try:
+            wav_path = speak_hindi(text_res.hindi_text, wav_target, model)
+        except Exception as exc:  # noqa: BLE001 - surfaced with context below
+            raise RuntimeError(
+                f"Hindi speech synthesis failed for {wav_target}: {exc}"
+            ) from exc
+        m5_ms = _elapsed_ms(m5_started)
+        result_wav = _as_path(wav_path, "speech output")
 
     timings = dict(timings)
     timings["m5_ms"] = m5_ms
@@ -165,17 +229,44 @@ def run_pipeline(
     image_path: Path,
     output_wav: Path = Path("tmp/output.wav"),
     model_path: Path = DEFAULT_MODEL_PATH,
+    use_dipole_pairing: bool = True,
+    use_physical_lattice: bool = True,
+    enable_correction: bool = True,
+    skip_tts: bool = False,
+    language: str = "hi",
 ) -> PipelineResult:
-    """Run end-to-end Hindi Braille OCR and offline speech generation.
+    """Run end-to-end Braille OCR and optional offline speech generation.
 
-    This is the locked public contract from :mod:`src.contracts`.  The actual
-    work lives in :func:`run_pipeline_timed` so callers that need stage timings
-    (such as the desktop status bar) never duplicate pipeline logic.
+    This is the locked public contract from :mod:`src.contracts`, extended with
+    trailing optional research toggles.  The actual work lives in
+    :func:`run_pipeline_timed` so callers that need stage timings (such as the
+    desktop status bar) never duplicate pipeline logic.
+
+    Args:
+        image_path: Photo or scan of an embossed Braille page.
+        output_wav: Destination WAV file when speech synthesis runs.
+        model_path: Piper voice model used for offline Hindi speech.
+        use_dipole_pairing: m1 highlight/shadow dipole pairing toggle.
+        use_physical_lattice: m2 physical-pitch lattice toggle.
+        enable_correction: m3 1-bit autocorrect toggle.
+        skip_tts: Skip speech synthesis and return ``None`` for the WAV path.
+            This is used by the desktop UI while audio is on hold.
+        language: Braille language table: ``"hi"`` (default Bharati Hindi),
+            ``"en"`` (English Grade 1) or ``"ru"`` (Russian Grade 1).
+
+    Returns:
+        ``(dots_res, grid_res, text_res, wav_path)``.  ``wav_path`` is ``None``
+        when TTS is skipped (explicitly or because the model file is missing).
     """
 
     results, _timings = run_pipeline_timed(
         image_path=image_path,
         output_wav=output_wav,
         model_path=model_path,
+        use_dipole_pairing=use_dipole_pairing,
+        use_physical_lattice=use_physical_lattice,
+        enable_correction=enable_correction,
+        skip_tts=skip_tts,
+        language=language,
     )
     return results

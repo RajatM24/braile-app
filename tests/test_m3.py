@@ -409,3 +409,380 @@ def test_non_string_cells_do_not_crash(bad: object) -> None:
     result = bits_to_hindi(GridResult(lines=[[bad]], annotated_image=_IMAGE))
     assert result.hindi_text == ""
     assert len(result.unknown_cells) == 1
+
+
+# ---------------------------------------------------------------------------
+# 1-bit Hamming-distance orthographic correction (IEEE ablation toggle)
+# ---------------------------------------------------------------------------
+
+
+def translate_with_correction(
+    enable: bool, *lines: list[str]
+) -> TranslationResult:
+    """Run the decoder with an explicit correction flag."""
+
+    return bits_to_hindi(
+        GridResult(lines=[list(line) for line in lines], annotated_image=_IMAGE),
+        enable_correction=enable,
+    )
+
+
+def test_correction_default_matches_explicit_true() -> None:
+    cells = [
+        cell(1, 3, 4, 5), cell(1, 3, 4), cell(2, 3, 4), cell(4),
+        cell(2, 3, 4, 5), cell(1, 5),
+    ]
+    default = bits_to_hindi(
+        GridResult(lines=[cells], annotated_image=_IMAGE)
+    )
+    explicit = translate_with_correction(True, cells)
+
+    assert default.hindi_text == explicit.hindi_text == "नमस्ते"
+    assert default.unknown_cells == explicit.unknown_cells == []
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [
+        # नमस्ते
+        [cell(1, 3, 4, 5), cell(1, 3, 4), cell(2, 3, 4), cell(4),
+         cell(2, 3, 4, 5), cell(1, 5)],
+        # हिन्दी अमर किताब कोयल
+        [
+            cell(1, 2, 5), cell(2, 4), cell(1, 3, 4, 5), cell(4),
+            cell(1, 4, 5), cell(3, 5), _SPACE,
+            cell(1), cell(1, 3, 4), cell(1, 2, 3, 5), _SPACE,
+            cell(1, 3), cell(2, 4), cell(2, 3, 4, 5), cell(3, 4, 5),
+            cell(1, 2), _SPACE,
+            cell(1, 3), cell(1, 3, 5), cell(1, 3, 4, 5, 6), cell(1, 2, 3),
+        ],
+        # numeric mode: 2024
+        [cell(3, 4, 5, 6), cell(1, 2), cell(2, 4, 5), cell(1, 2), cell(1, 4, 5)],
+    ],
+)
+def test_clean_text_is_identical_with_and_without_correction(
+    cells: list[str],
+) -> None:
+    corrected = translate_with_correction(True, cells)
+    baseline = translate_with_correction(False, cells)
+
+    assert corrected.hindi_text == baseline.hindi_text
+    assert corrected.unknown_cells == baseline.unknown_cells == []
+
+
+def test_one_bit_shadow_drop_is_repaired_to_consonant() -> None:
+    # क (dots 1+3) loses dot 1, leaving only dot 3 — the candrabindu cell.
+    # Bare candrabindu at word start is illegal, and exactly one Hamming-1
+    # candidate (क) is grammatical, so the corrector repairs it.
+    broken = [cell(3), cell(1, 3, 4), cell(1, 2, 3)]
+
+    repaired = translate_with_correction(True, broken)
+    ablated = translate_with_correction(False, broken)
+
+    assert repaired.hindi_text == "कमल"
+    assert repaired.unknown_cells == []
+    assert ablated.hindi_text == "ँमल"
+    assert ablated.unknown_cells == []
+
+
+def test_matra_at_word_start_stays_an_independent_vowel() -> None:
+    # A vowel cell has a legitimate independent-letter reading at word start,
+    # so it is not an illegal sequence and the corrector must not touch it.
+    corrected = translate_with_correction(True, [cell(3, 4, 5)])
+    baseline = translate_with_correction(False, [cell(3, 4, 5)])
+
+    assert corrected.hindi_text == baseline.hindi_text == "आ"
+    assert corrected.unknown_cells == baseline.unknown_cells == []
+
+
+def test_ambiguous_one_bit_unknown_is_not_guessed() -> None:
+    # ⠶ (dots 2,3,5,6) is not in the Hindi table and has several equally
+    # grammatical Hamming-1 neighbours (झ, ट, फ), so no repair is allowed.
+    unmapped = cell(2, 3, 5, 6)
+
+    corrected = translate_with_correction(True, [unmapped])
+    baseline = translate_with_correction(False, [unmapped])
+
+    assert corrected.hindi_text == baseline.hindi_text == ""
+    assert corrected.unknown_cells == [unmapped]
+    assert baseline.unknown_cells == [unmapped]
+
+
+def test_dangling_halant_is_not_guessed() -> None:
+    corrected = translate_with_correction(True, [cell(4)])
+    baseline = translate_with_correction(False, [cell(4)])
+
+    assert corrected.hindi_text == baseline.hindi_text == ""
+    assert corrected.unknown_cells == baseline.unknown_cells == []
+
+
+def test_correction_keeps_consonant_state_for_following_matra() -> None:
+    # Repaired क must still accept the following ा as a dependent matra.
+    broken = [cell(3), cell(3, 4, 5)]
+
+    result = translate_with_correction(True, broken)
+
+    assert result.hindi_text == "का"
+    assert result.unknown_cells == []
+
+
+# ---------------------------------------------------------------------------
+# Pluggable language tables: Hindi (default), English, Russian, custom
+# ---------------------------------------------------------------------------
+
+
+def translate_lang(
+    *lines: list[str],
+    language: str = "hi",
+    enable_correction: bool = True,
+    custom_table: dict[str, str] | None = None,
+) -> TranslationResult:
+    """Run the decoder with an explicit language or custom table."""
+
+    return bits_to_hindi(
+        GridResult(lines=[list(line) for line in lines], annotated_image=_IMAGE),
+        enable_correction=enable_correction,
+        language=language,
+        custom_table=custom_table,
+    )
+
+
+def test_hindi_is_still_the_default_language() -> None:
+    cells = [cell(1, 3), cell(1, 3, 4), cell(1, 2, 3)]
+
+    assert translate_lang(cells).hindi_text == "कमल"
+    assert translate_lang(cells, language="hi").hindi_text == "कमल"
+
+
+def test_unsupported_language_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="Unsupported language"):
+        translate_lang([cell(1, 3)], language="fr")
+
+
+# -- English Grade 1 --------------------------------------------------------
+
+_EN_HELLO = [cell(1, 2, 5), cell(1, 5), cell(1, 2, 3), cell(1, 2, 3), cell(1, 3, 5)]
+
+
+def test_english_letters_decode_to_lowercase() -> None:
+    result = translate_lang(_EN_HELLO, language="en")
+
+    assert result.hindi_text == "hello"
+    assert result.unknown_cells == []
+
+
+def test_english_capital_indicator_uppercases_next_letter() -> None:
+    result = translate_lang([cell(6)] + _EN_HELLO, language="en")
+
+    assert result.hindi_text == "Hello"
+    assert result.unknown_cells == []
+
+
+def test_english_capital_indicator_can_capitalize_each_letter() -> None:
+    cells: list[str] = []
+    for letter in _EN_HELLO:
+        cells.extend([cell(6), letter])
+
+    assert translate_lang(cells, language="en").hindi_text == "HELLO"
+
+
+def test_english_numeric_mode_decodes_all_digits() -> None:
+    cells = [
+        cell(3, 4, 5, 6),  # number sign
+        cell(1), cell(1, 2), cell(1, 4), cell(1, 4, 5), cell(1, 5),
+        cell(1, 2, 4), cell(1, 2, 4, 5), cell(1, 2, 5), cell(2, 4),
+        cell(2, 4, 5),
+    ]
+
+    assert translate_lang(cells, language="en").hindi_text == "1234567890"
+
+
+def test_english_numeric_mode_ends_at_space() -> None:
+    cells = [cell(3, 4, 5, 6), cell(1), _SPACE, cell(1, 2, 5), cell(2, 4)]
+
+    assert translate_lang(cells, language="en").hindi_text == "1 hi"
+
+
+def test_english_basic_punctuation() -> None:
+    cells = [
+        cell(1, 2, 5), cell(2, 4), cell(2),  # hi,
+        _SPACE,
+        cell(1, 3, 5), cell(1, 3), cell(2, 3, 6),  # ok?
+    ]
+
+    assert translate_lang(cells, language="en").hindi_text == "hi, ok?"
+
+
+def test_english_apostrophe_and_hyphen() -> None:
+    cells = [
+        cell(1, 4, 5), cell(1, 3, 5), cell(1, 3, 4, 5), cell(3),
+        cell(2, 3, 4, 5),  # don't
+        _SPACE,
+        cell(2, 4, 5, 6), cell(1, 5), cell(1, 2, 3), cell(1, 2, 3),
+        cell(3, 6),  # well-
+        cell(1, 2), cell(1, 5), cell(2, 4), cell(1, 3, 4, 5), cell(1, 2, 4, 5),
+        # being
+    ]
+
+    assert translate_lang(cells, language="en").hindi_text == "don't well-being"
+
+
+def test_english_unique_one_bit_unknown_is_repaired() -> None:
+    # ⠵-like pattern (dots 1,2,4,6) is not an English symbol; its only
+    # Hamming-1 neighbour in the English table is f (dots 1,2,4).
+    broken = cell(1, 2, 4, 6)
+
+    corrected = translate_lang([broken], language="en", enable_correction=True)
+    baseline = translate_lang([broken], language="en", enable_correction=False)
+
+    assert corrected.hindi_text == "f"
+    assert corrected.unknown_cells == []
+    assert baseline.hindi_text == ""
+    assert baseline.unknown_cells == [broken]
+
+
+def test_english_ambiguous_one_bit_unknown_is_not_guessed() -> None:
+    # All six dots raised is one bit away from both q and y in English.
+    unmapped = cell(1, 2, 3, 4, 5, 6)
+
+    corrected = translate_lang([unmapped], language="en", enable_correction=True)
+
+    assert corrected.hindi_text == ""
+    assert corrected.unknown_cells == [unmapped]
+
+
+# -- Russian Grade 1 --------------------------------------------------------
+
+_RUSSIAN_ALPHABET = [
+    ((1,), "а"),
+    ((1, 2), "б"),
+    ((2, 4, 5, 6), "в"),
+    ((1, 2, 4, 5), "г"),
+    ((1, 4, 5), "д"),
+    ((1, 5), "е"),
+    ((1, 6), "ё"),
+    ((2, 4, 5), "ж"),
+    ((1, 3, 5, 6), "з"),
+    ((2, 4), "и"),
+    ((1, 2, 3, 4, 6), "й"),
+    ((1, 3), "к"),
+    ((1, 2, 3), "л"),
+    ((1, 3, 4), "м"),
+    ((1, 3, 4, 5), "н"),
+    ((1, 3, 5), "о"),
+    ((1, 2, 3, 4), "п"),
+    ((1, 2, 3, 5), "р"),
+    ((2, 3, 4), "с"),
+    ((2, 3, 4, 5), "т"),
+    ((1, 3, 6), "у"),
+    ((1, 2, 4), "ф"),
+    ((1, 2, 5), "х"),
+    ((1, 4), "ц"),
+    ((1, 2, 3, 4, 5), "ч"),
+    ((1, 5, 6), "ш"),
+    ((1, 3, 4, 6), "щ"),
+    ((1, 2, 3, 5, 6), "ъ"),
+    ((2, 3, 4, 6), "ы"),
+    ((2, 3, 4, 5, 6), "ь"),
+    ((2, 4, 6), "э"),
+    ((1, 2, 5, 6), "ю"),
+    ((1, 2, 4, 6), "я"),
+]
+
+
+@pytest.mark.parametrize(("dots", "letter"), _RUSSIAN_ALPHABET)
+def test_russian_every_letter(dots: tuple[int, ...], letter: str) -> None:
+    assert translate_lang([cell(*dots)], language="ru").hindi_text == letter
+
+
+_RU_PRIVET = [
+    cell(1, 2, 3, 4), cell(1, 2, 3, 5), cell(2, 4),
+    cell(2, 4, 5, 6), cell(1, 5), cell(2, 3, 4, 5),
+]
+
+
+def test_russian_word_and_capital_indicator() -> None:
+    assert translate_lang(_RU_PRIVET, language="ru").hindi_text == "привет"
+    assert (
+        translate_lang([cell(6)] + _RU_PRIVET, language="ru").hindi_text
+        == "Привет"
+    )
+
+
+def test_russian_digits_and_period() -> None:
+    cells = [cell(3, 4, 5, 6), cell(1), cell(1, 2), cell(1, 4), cell(2, 5, 6)]
+
+    assert translate_lang(cells, language="ru").hindi_text == "123."
+
+
+def test_russian_basic_punctuation() -> None:
+    cells = [
+        cell(1, 2, 3, 4), cell(1, 2, 3, 5), cell(2, 4),
+        cell(2, 4, 5, 6), cell(1, 5), cell(2, 3, 4, 5),  # привет
+        cell(2),  # ,
+        _SPACE,
+        cell(1, 2, 5), cell(1, 3, 5), cell(1, 2, 3, 5),
+        cell(1, 3, 5), cell(1, 5, 6), cell(1, 3, 5),  # хорошо
+        cell(2, 3, 6),  # ?
+    ]
+
+    assert translate_lang(cells, language="ru").hindi_text == "привет, хорошо?"
+
+
+# -- Custom tables ----------------------------------------------------------
+
+_CUSTOM_TABLE = {
+    cell(1): "A",
+    cell(1, 2): "B",
+    cell(1, 4): "C",
+}
+
+
+def test_custom_table_decodes_literally() -> None:
+    result = translate_lang(
+        [cell(1), cell(1, 2), _SPACE, cell(1, 4)],
+        custom_table=_CUSTOM_TABLE,
+    )
+
+    assert result.hindi_text == "AB C"
+    assert result.unknown_cells == []
+
+
+def test_custom_table_reports_unmapped_cells() -> None:
+    unmapped = cell(2, 3, 5, 6)
+
+    result = translate_lang([cell(1), unmapped], custom_table=_CUSTOM_TABLE)
+
+    assert result.hindi_text == "A"
+    assert result.unknown_cells == [unmapped]
+
+
+def test_custom_table_overrides_the_builtin_language_table() -> None:
+    result = translate_lang(
+        [cell(1, 3)],
+        language="hi",
+        custom_table={cell(1, 3): "X"},
+    )
+
+    assert result.hindi_text == "X"
+
+
+def test_custom_table_rejects_malformed_keys() -> None:
+    with pytest.raises(ValueError, match="6-bit"):
+        translate_lang([cell(1)], custom_table={"1000": "A"})
+
+
+def test_custom_table_rejects_non_string_values() -> None:
+    with pytest.raises(ValueError, match="values must be strings"):
+        translate_lang(
+            [cell(1)],
+            custom_table={cell(1): 1},  # type: ignore[dict-item]
+        )
+
+
+def test_custom_table_must_be_a_mapping() -> None:
+    with pytest.raises(TypeError, match="custom_table must be a dict"):
+        translate_lang(
+            [cell(1)],
+            custom_table=[(cell(1), "A")],  # type: ignore[arg-type]
+        )
