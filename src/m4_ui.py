@@ -84,7 +84,7 @@ def _read_bgr_image(path: Path) -> np.ndarray:
         raise ValueError(f"Image file is empty: {path}")
 
     buffer = np.frombuffer(raw, dtype=np.uint8)
-    image = cv2.imdecode(buffer, cv2.IMREAD_COLOR) if buffer.size else None
+    image = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
     if image is None or image.size == 0:
         raise ValueError(f"Could not decode image file: {path}")
     return image
@@ -147,6 +147,19 @@ def _clear_tk_label_image(label: ctk.CTkLabel) -> None:
     inner_label = getattr(label, "_label", None)
     if inner_label is not None:
         inner_label.configure(image="")
+
+
+def _clear_preview(
+    label: ctk.CTkLabel,
+    preview_images: dict[str, ctk.CTkImage],
+    name: str,
+    text: str,
+) -> None:
+    """Reset one preview label and release its cached CTkImage."""
+
+    label.configure(image=None, text=text)
+    _clear_tk_label_image(label)
+    preview_images.pop(name, None)
 
 
 def _devanagari_font(size: int, weight: str = "normal") -> ctk.CTkFont:
@@ -513,17 +526,15 @@ class BrailleApp(ctk.CTk):
     def _set_preview(self, name: str, image: np.ndarray | None) -> None:
         label = self.preview_labels[name]
         if image is None:
-            label.configure(image=None, text=_PLACEHOLDER_TEXT)
-            _clear_tk_label_image(label)
-            self._preview_images.pop(name, None)
+            _clear_preview(label, self._preview_images, name, _PLACEHOLDER_TEXT)
             return
 
         try:
             pil_image = _to_pil(image)
         except (ValueError, cv2.error):
-            label.configure(image=None, text="Preview unavailable")
-            _clear_tk_label_image(label)
-            self._preview_images.pop(name, None)
+            _clear_preview(
+                label, self._preview_images, name, "Preview unavailable"
+            )
             return
 
         width, height = _fit_size(*pil_image.size)
@@ -630,6 +641,49 @@ class BrailleApp(ctk.CTk):
             "",
         )
 
+    def _show_unknown_cells(self, unknown_cells: list[str]) -> None:
+        unknown = list(unknown_cells)
+        if unknown:
+            preview = ", ".join(unknown[:12])
+            suffix = " ..." if len(unknown) > 12 else ""
+            self.unknown_label.configure(
+                text=f"Unknown cells: {len(unknown)}\n{preview}{suffix}"
+            )
+        else:
+            self.unknown_label.configure(text="Unknown cells: 0")
+
+    def _show_results(
+        self,
+        dots_res: DotDetectionResult,
+        grid_res: GridResult,
+        text_res: TranslationResult,
+        total_ms: float,
+    ) -> None:
+        self._set_preview("Original Image", self._original_image)
+        self._set_preview("Dot Detection", dots_res.debug_image)
+        self._set_preview("6-Bit Grid", grid_res.annotated_image)
+
+        hindi_text = text_res.hindi_text or ""
+        has_text = bool(hindi_text.strip())
+        self._set_textbox(
+            self.output_text,
+            hindi_text if has_text else "(no text recognized)",
+        )
+        self._has_output = has_text
+
+        cells = "\n".join(" ".join(line) for line in grid_res.lines)
+        self._set_textbox(
+            self.cells_text,
+            cells if cells.strip() else "(no cells reconstructed)",
+        )
+
+        self._show_unknown_cells(text_res.unknown_cells)
+
+        cell_count = sum(
+            1 for line in grid_res.lines for cell in line if cell != "000000"
+        )
+        self._set_counts(len(dots_res.dots), cell_count, total_ms)
+
     def _pipeline_finished(
         self,
         results: tuple[
@@ -644,35 +698,7 @@ class BrailleApp(ctk.CTk):
         self.last_wav = wav_path
         dots_res, grid_res, text_res, _wav = results
 
-        self._set_preview("Original Image", self._original_image)
-        self._set_preview("Dot Detection", dots_res.debug_image)
-        self._set_preview("6-Bit Grid", grid_res.annotated_image)
-
-        hindi_text = text_res.hindi_text or ""
-        self._set_textbox(
-            self.output_text,
-            hindi_text if hindi_text.strip() else "(no text recognized)",
-        )
-        self._has_output = bool(hindi_text.strip())
-
-        cells = "\n".join(" ".join(line) for line in grid_res.lines)
-        self._set_textbox(
-            self.cells_text,
-            cells if cells.strip() else "(no cells reconstructed)",
-        )
-
-        unknown = list(text_res.unknown_cells)
-        if unknown:
-            preview = ", ".join(unknown[:12])
-            suffix = " ..." if len(unknown) > 12 else ""
-            self.unknown_label.configure(
-                text=f"Unknown cells: {len(unknown)}\n{preview}{suffix}"
-            )
-        else:
-            self.unknown_label.configure(text="Unknown cells: 0")
-
-        cell_count = sum(1 for line in grid_res.lines for cell in line if cell != "000000")
-        self._set_counts(len(dots_res.dots), cell_count, total_ms)
+        self._show_results(dots_res, grid_res, text_res, total_ms)
 
         if audio_warning:
             self._show_warning(audio_warning)

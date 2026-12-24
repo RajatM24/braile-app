@@ -108,8 +108,6 @@ def _read_image(image_path: Path) -> np.ndarray | None:
         return None
 
     buffer = np.frombuffer(raw, dtype=np.uint8)
-    if buffer.size == 0:
-        return None
     return cv2.imdecode(buffer, cv2.IMREAD_COLOR)
 
 
@@ -354,16 +352,12 @@ def _deduplicate(candidates: list[_Candidate]) -> list[_Candidate]:
 
     unique: list[_Candidate] = []
     for candidate in sorted(candidates, key=lambda item: -item.radius):
-        duplicate = False
-        for other in unique:
-            min_distance = 0.75 * (candidate.radius + other.radius)
-            if (
-                (candidate.x - other.x) ** 2 + (candidate.y - other.y) ** 2
-                <= min_distance**2
-            ):
-                duplicate = True
-                break
-        if not duplicate:
+        is_duplicate = any(
+            (candidate.x - other.x) ** 2 + (candidate.y - other.y) ** 2
+            <= (0.75 * (candidate.radius + other.radius)) ** 2
+            for other in unique
+        )
+        if not is_duplicate:
             unique.append(candidate)
     return unique
 
@@ -419,14 +413,15 @@ def _pair_highlights_and_shadows(
     unchanged so ordinary single-polarity dots still work.
     """
 
+    combined = list(highlights) + list(shadows)
     if not highlights or not shadows:
-        return list(highlights) + list(shadows)
+        return combined
 
     radii = [candidate.radius for candidate in highlights]
     radii.extend(candidate.radius for candidate in shadows)
     reference_diameter = 2.0 * float(np.median(radii))
     if reference_diameter <= 0.0:
-        return list(highlights) + list(shadows)
+        return combined
 
     minimum = _PAIR_MIN_DIAMETERS * reference_diameter
     maximum = _PAIR_MAX_DIAMETERS * reference_diameter
@@ -439,7 +434,7 @@ def _pair_highlights_and_shadows(
                 raw_pairs.append((distance, highlight_index, shadow_index))
 
     if not raw_pairs:
-        return list(highlights) + list(shadows)
+        return combined
 
     # Estimate the illumination axis from the plausible pairs.  Angles are
     # doubled before averaging so that opposite directions wrap correctly.
@@ -535,6 +530,16 @@ def _otsu_polarity_masks(flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
+def _mask_candidates(
+    mask: np.ndarray, flat: np.ndarray, gate: float, dark: bool
+) -> list[_Candidate]:
+    """Extract, consensus-filter and re-centre candidates from one mask."""
+
+    candidates = _contour_candidates(mask, flat, gate, dark)
+    candidates = _filter_by_consensus(candidates)
+    return [_refine_centre(candidate, mask) for candidate in candidates]
+
+
 def _baseline_candidates(
     flat: np.ndarray, gate: float
 ) -> tuple[list[_Candidate], np.ndarray]:
@@ -549,10 +554,7 @@ def _baseline_candidates(
     per_polarity: list[list[_Candidate]] = []
 
     for dark, mask in zip((True, False), masks):
-        candidates = _contour_candidates(mask, flat, gate, dark)
-        candidates = _filter_by_consensus(candidates)
-        candidates = [_refine_centre(candidate, mask) for candidate in candidates]
-        per_polarity.append(candidates)
+        per_polarity.append(_mask_candidates(mask, flat, gate, dark))
 
     dark_candidates, bright_candidates = per_polarity
     if len(bright_candidates) > len(dark_candidates):
@@ -595,10 +597,7 @@ def _select_polarity(
     per_polarity: list[list[_Candidate]] = []
 
     for dark, mask in zip((True, False), masks):
-        candidates = _contour_candidates(mask, flat, gate, dark)
-        candidates = _filter_by_consensus(candidates)
-        candidates = [_refine_centre(candidate, mask) for candidate in candidates]
-        per_polarity.append(candidates)
+        per_polarity.append(_mask_candidates(mask, flat, gate, dark))
 
     # ``_polarity_masks`` returns dark first, then bright.
     dark_candidates, bright_candidates = per_polarity

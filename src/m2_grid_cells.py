@@ -119,17 +119,15 @@ def _circular_phase(values: Sequence[float], period: float) -> float | None:
 # ---------------------------------------------------------------------------
 
 
-def _nearest_neighbour_radius(dots: Sequence[tuple[float, float]]) -> float:
-    """Fallback dot-radius estimate from the median nearest-neighbour distance."""
+def _median_nearest_distance(
+    dots: Sequence[tuple[float, float]],
+) -> float | None:
+    """Median nearest-neighbour distance, or ``None`` when undefined."""
 
-    if not dots:
-        return 1.0
-    if len(dots) == 1:
-        return 1.0
+    if len(dots) < 2:
+        return None
 
     points = np.asarray(dots, dtype=np.float64)
-    # Braille pages can contain many dots; a deterministic sample keeps this
-    # inexpensive while still giving a stable median.
     if len(points) > 512:
         step = max(1, len(points) // 512)
         sample = points[::step][:512]
@@ -143,11 +141,36 @@ def _nearest_neighbour_radius(dots: Sequence[tuple[float, float]]) -> float:
     nearest = distances.min(axis=1)
     nearest = nearest[np.isfinite(nearest)]
     if nearest.size == 0:
-        return 1.0
+        return None
+    return float(np.median(nearest))
 
-    spacing = float(np.median(nearest))
+
+def _nearest_neighbour_radius(dots: Sequence[tuple[float, float]]) -> float:
+    """Fallback dot-radius estimate from the median nearest-neighbour distance."""
+
+    spacing = _median_nearest_distance(dots)
+    if spacing is None:
+        return 1.0
     # Neighbouring dots within a cell are separated by roughly 3.2 radii.
     return max(1.0, spacing * _DOT_RADIUS_TO_SPACING)
+
+
+def _cluster_by_coordinate(
+    points: Sequence[tuple[float, float]],
+    coordinate: int,
+    tolerance: float,
+) -> list[list[tuple[float, float]]]:
+    """Group points whose adjacent values on ``coordinate`` are within tolerance."""
+
+    ordered = sorted(points, key=lambda point: point[coordinate])
+    groups: list[list[tuple[float, float]]] = [[ordered[0]]]
+    for point in ordered[1:]:
+        previous = groups[-1][-1][coordinate]
+        if point[coordinate] - previous <= tolerance:
+            groups[-1].append(point)
+        else:
+            groups.append([point])
+    return groups
 
 
 def _cluster_rows(
@@ -155,15 +178,7 @@ def _cluster_rows(
 ) -> list[_Row]:
     """Cluster dots into horizontal rows using adaptive single-link clustering."""
 
-    ordered = sorted(dots, key=lambda point: point[1])
-    groups: list[list[tuple[float, float]]] = [[ordered[0]]]
-    for point in ordered[1:]:
-        previous_y = groups[-1][-1][1]
-        if point[1] - previous_y <= tolerance:
-            groups[-1].append(point)
-        else:
-            groups.append([point])
-
+    groups = _cluster_by_coordinate(dots, 1, tolerance)
     return [
         _Row(
             y=mean(point[1] for point in group),
@@ -335,26 +350,10 @@ def _lattice_score(
     return total
 
 
-def _assign_rows_to_lines(
-    rows: Sequence[_Row], dy: float
-) -> list[list[_Row]]:
-    """Group dot rows into text lines using the physical line-pitch lattice.
-
-    Simple gap thresholds break down when a whole dot row is missing from a
-    sparse line: the remaining top and bottom rows are then two dot spacings
-    apart, which is almost the same as the gap between adjacent text lines.
-    Braille lines repeat every ``10 mm / 2.4 mm`` dot spacings, so fitting the
-    rows to that periodic lattice is far more reliable.
-    """
-
-    if not rows:
-        return []
-    if len(rows) == 1:
-        rows[0].slot = 0
-        return [[rows[0]]]
-
-    ordered = sorted(rows, key=lambda row: row.y)
-    line_pitch = _LINE_PITCH_RATIO * dy
+def _select_lattice_offset(
+    ordered: Sequence[_Row], line_pitch: float, dy: float
+) -> float:
+    """Pick the best line offset from candidate row-to-slot placements."""
 
     # Candidate line offsets come from placing each observed row in each of the
     # three possible dot slots.  Scoring them selects the best global lattice.
@@ -372,7 +371,7 @@ def _assign_rows_to_lines(
             unique_candidates.append(candidate)
 
     anchor = ordered[0].y % line_pitch
-    offset = min(
+    return min(
         unique_candidates,
         key=lambda candidate: (
             round(_lattice_score(ordered, candidate, line_pitch, dy), 6),
@@ -380,8 +379,13 @@ def _assign_rows_to_lines(
         ),
     )
 
-    # Refine the pitch and offset from the rows' own line-top estimates.  This
-    # tolerates small scanner/printing variations in the physical line pitch.
+
+def _refine_lattice_fit(
+    ordered: Sequence[_Row], offset: float, line_pitch: float, dy: float
+) -> tuple[float, float]:
+    """Refine line offset and pitch from the rows' own line-top estimates."""
+
+    # This tolerates small scanner/printing variations in the physical line pitch.
     for _ in range(4):
         tops: dict[int, list[float]] = {}
         for row in ordered:
@@ -417,6 +421,14 @@ def _assign_rows_to_lines(
             offset,
         )
 
+    return offset, line_pitch
+
+
+def _group_rows_by_line(
+    ordered: Sequence[_Row], offset: float, line_pitch: float, dy: float
+) -> list[list[_Row]]:
+    """Assign rows to lattice lines and return them in line order."""
+
     grouped: dict[int, list[_Row]] = {}
     for row in ordered:
         line_index, slot = _assign_row_to_lattice(
@@ -426,6 +438,33 @@ def _assign_rows_to_lines(
         grouped.setdefault(line_index, []).append(row)
 
     return [grouped[index] for index in sorted(grouped)]
+
+
+def _assign_rows_to_lines(
+    rows: Sequence[_Row], dy: float
+) -> list[list[_Row]]:
+    """Group dot rows into text lines using the physical line-pitch lattice.
+
+    Simple gap thresholds break down when a whole dot row is missing from a
+    sparse line: the remaining top and bottom rows are then two dot spacings
+    apart, which is almost the same as the gap between adjacent text lines.
+    Braille lines repeat every ``10 mm / 2.4 mm`` dot spacings, so fitting the
+    rows to that periodic lattice is far more reliable.
+    """
+
+    if not rows:
+        return []
+    if len(rows) == 1:
+        rows[0].slot = 0
+        return [[rows[0]]]
+
+    ordered = sorted(rows, key=lambda row: row.y)
+    line_pitch = _LINE_PITCH_RATIO * dy
+    offset = _select_lattice_offset(ordered, line_pitch, dy)
+    offset, line_pitch = _refine_lattice_fit(
+        ordered, offset, line_pitch, dy
+    )
+    return _group_rows_by_line(ordered, offset, line_pitch, dy)
 
 
 def _fit_line_geometry(rows: Sequence[_Row], dy: float) -> float:
@@ -449,15 +488,7 @@ def _cluster_columns(
     if not points:
         return []
 
-    ordered = sorted(points, key=lambda point: point[0])
-    groups: list[list[tuple[float, float]]] = [[ordered[0]]]
-    for point in ordered[1:]:
-        previous_x = groups[-1][-1][0]
-        if point[0] - previous_x <= tolerance:
-            groups[-1].append(point)
-        else:
-            groups.append([point])
-
+    groups = _cluster_by_coordinate(points, 0, tolerance)
     return [
         _Column(
             x=mean(point[0] for point in group),
@@ -783,28 +814,16 @@ def _draw_cell_debug(
 # ---------------------------------------------------------------------------
 
 
-def _median_nearest_distance(dots: Sequence[tuple[float, float]]) -> float | None:
-    """Median nearest-neighbour distance, used by the naive baseline."""
+def _finite_dots(detection: DotDetectionResult) -> list[tuple[float, float]]:
+    """Return valid finite ``(x, y)`` pairs from ``detection.dots``."""
 
-    if len(dots) < 2:
-        return None
-
-    points = np.asarray(dots, dtype=np.float64)
-    if len(points) > 512:
-        step = max(1, len(points) // 512)
-        sample = points[::step][:512]
-    else:
-        sample = points
-
-    dx = sample[:, None, 0] - points[None, :, 0]
-    dy = sample[:, None, 1] - points[None, :, 1]
-    dist = np.sqrt(dx * dx + dy * dy)
-    dist[dist <= 1e-9] = np.inf
-    nearest = dist.min(axis=1)
-    nearest = nearest[np.isfinite(nearest)]
-    if nearest.size == 0:
-        return None
-    return float(np.median(nearest))
+    return [
+        (float(point[0]), float(point[1]))
+        for point in detection.dots
+        if len(point) >= 2
+        and math.isfinite(float(point[0]))
+        and math.isfinite(float(point[1]))
+    ]
 
 
 def _dots_to_cells_naive(detection: DotDetectionResult) -> GridResult:
@@ -819,13 +838,7 @@ def _dots_to_cells_naive(detection: DotDetectionResult) -> GridResult:
     """
 
     annotated_image = _as_color_copy(detection.debug_image)
-    dots = [
-        (float(point[0]), float(point[1]))
-        for point in detection.dots
-        if len(point) >= 2
-        and math.isfinite(float(point[0]))
-        and math.isfinite(float(point[1]))
-    ]
+    dots = _finite_dots(detection)
     if not dots:
         return GridResult(lines=[], annotated_image=annotated_image)
 
@@ -914,11 +927,7 @@ def dots_to_cells(
         return _dots_to_cells_naive(detection)
 
     annotated_image = _as_color_copy(detection.debug_image)
-    dots = [
-        (float(point[0]), float(point[1]))
-        for point in detection.dots
-        if len(point) >= 2 and math.isfinite(float(point[0])) and math.isfinite(float(point[1]))
-    ]
+    dots = _finite_dots(detection)
 
     if not dots:
         return GridResult(lines=[], annotated_image=annotated_image)

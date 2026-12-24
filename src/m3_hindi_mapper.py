@@ -371,6 +371,15 @@ _PREFIX_CONSONANT_FOLLOWERS: frozenset[str] = frozenset(
 )
 
 
+def _as_cell_list(cells: object) -> list[object]:
+    """Return cells as a list, wrapping non-iterable values as one cell."""
+
+    try:
+        return list(cells)  # type: ignore[arg-type]
+    except TypeError:
+        return [cells]
+
+
 def _hamming_neighbours(cell: str) -> list[str]:
     """Return all 6-bit patterns exactly one bit away from ``cell``."""
 
@@ -603,10 +612,7 @@ class _LineDecoder:
     # -- main loop --------------------------------------------------------
     def decode(self, cells: object) -> str:
         """Decode one line of cells and return the Devanagari string."""
-        try:
-            items = list(cells)  # type: ignore[arg-type]
-        except TypeError:        # defensive: a bare string is one cell list
-            items = [cells]
+        items = _as_cell_list(cells)
 
         count = len(items)
         index = 0
@@ -717,18 +723,11 @@ class _LineDecoder:
                 continue
 
             # ---- 6. codas: anusvara / candrabindu ----------------------
-            if cell == ANUSVARA:
+            if cell in (ANUSVARA, CHANDRABINDU):
                 if self.word_start and not self.after_consonant:
                     if self._try_correction(items, index, cell, peek(1)):
                         continue
-                self._write_coda("ं")
-                index += 1
-                continue
-            if cell == CHANDRABINDU:
-                if self.word_start and not self.after_consonant:
-                    if self._try_correction(items, index, cell, peek(1)):
-                        continue
-                self._write_coda("ँ")
+                self._write_coda("ं" if cell == ANUSVARA else "ँ")
                 index += 1
                 continue
 
@@ -843,10 +842,7 @@ class _AlphabeticLineDecoder:
     def decode(self, cells: object) -> str:
         """Decode one line of cells into text."""
 
-        try:
-            items = list(cells)  # type: ignore[arg-type]
-        except TypeError:        # defensive: a bare string is one cell list
-            items = [cells]
+        items = _as_cell_list(cells)
 
         count = len(items)
         index = 0
@@ -936,10 +932,7 @@ class _TableLineDecoder:
     def decode(self, cells: object) -> str:
         """Decode one line of cells using the custom table literally."""
 
-        try:
-            items = list(cells)  # type: ignore[arg-type]
-        except TypeError:        # defensive: a bare string is one cell list
-            items = [cells]
+        items = _as_cell_list(cells)
 
         for raw in items:
             cell = raw if isinstance(raw, str) else str(raw)
