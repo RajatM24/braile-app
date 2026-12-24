@@ -831,3 +831,43 @@ def test_m4_ui_imports_headlessly_without_opening_a_window() -> None:
 
     assert completed.returncode == 0, completed.stderr
     assert "src.m4_ui" in completed.stdout
+
+
+def test_m4_ui_preview_recovers_after_clearing_image() -> None:
+    """Regression: clearing a preview must not leave a dead Tk image name."""
+
+    import gc
+    import tkinter as tk
+    from types import SimpleNamespace
+
+    ctk = pytest.importorskip("customtkinter")
+    import src.m4_ui as ui
+
+    try:
+        root = ctk.CTk()
+    except tk.TclError as exc:
+        pytest.skip(f"no GUI display available: {exc}")
+
+    root.withdraw()
+    try:
+        label = ctk.CTkLabel(root, text="No image loaded")
+        label.pack()
+        fake_app = SimpleNamespace(
+            preview_labels={"Dot Detection": label},
+            _preview_images={},
+        )
+        image = np.zeros((40, 60, 3), dtype=np.uint8)
+
+        ui.BrailleApp._set_preview(fake_app, "Dot Detection", image)
+        gc.collect()
+        ui.BrailleApp._set_preview(fake_app, "Dot Detection", None)
+        gc.collect()
+
+        assert label._label.cget("image") == ""
+
+        ui.BrailleApp._set_preview(fake_app, "Dot Detection", image)
+        gc.collect()
+        assert "Dot Detection" in fake_app._preview_images
+        assert label._label.cget("image") != ""
+    finally:
+        root.destroy()
