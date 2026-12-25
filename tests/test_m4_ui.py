@@ -64,3 +64,13 @@ def test_clamp_font_size_enforces_bounds() -> None:
     assert ui.clamp_font_size(1) == 12
     assert ui.clamp_font_size(24) == 24
     assert ui.clamp_font_size(99) == 36
+
+
+# Prank helper tests -------------------------------------------------------
+
+
+def test_prank_copy_matches_requested_message() -> None:
+    """The harmless UI-only prank shows the requested two blink messages."""
+
+    assert ui._PRANK_HEADLINE == "⚠ YOUR DEVICE HAS BEEN HACKED ⚠"
+    assert ui._PRANK_SIGNATURE == "by TEJ"
