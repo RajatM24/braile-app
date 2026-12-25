@@ -77,6 +77,8 @@ _MAX_PREVIEW_HEIGHT = 500
 _PLACEHOLDER_TEXT = "No image loaded"
 _WARNING_COLOR = ("#B45309", "#FBBF24")
 _ERROR_COLOR = ("#B91C1C", "#F87171")
+_PRANK_HACKED_COLOR = ("#B91C1C", "#EF4444")
+_PRANK_TEJ_COLOR = ("#059669", "#10B981")
 
 _LANGUAGE_LABELS = (
     "Hindi (Bharati)",
@@ -102,10 +104,17 @@ _DEFAULT_FONT_SIZE = 24
 
 _OVERLAY_TABS = ("Dot Detection", "6-Bit Grid")
 
+# ---------------------------------------------------------------------------
+# Prank helpers (blinking "hacked by TEJ" pop-up)
+# ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# CLI and pure helpers
-# ---------------------------------------------------------------------------
+# Pure helper data lives at module scope so headless tests can exercise the
+# blink cycle without creating a Tk window.
+_PRANK_SHOW_DELAY_MS = 2500
+_PRANK_BLINK_INTERVAL_MS = 450
+
+_PRANK_HEADLINE = "⚠ YOUR DEVICE HAS BEEN HACKED ⚠"
+_PRANK_SIGNATURE = "by Rajat Dalal"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -336,6 +345,12 @@ class BrailleApp(ctk.CTk):
         self.correction_var = ctk.BooleanVar(value=True)
         self.language_var = tk.StringVar(value=_DEFAULT_LANGUAGE_LABEL)
 
+        # Prank pop-up state (see ``_show_prank``).
+        self._prank_after_id: str | None = None
+        self._prank_tick_after_id: str | None = None
+        self._prank_window: ctk.CTkToplevel | None = None
+        self._prank_step = 0
+
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._build_header()
@@ -344,6 +359,8 @@ class BrailleApp(ctk.CTk):
         self._bind_shortcuts()
         self._apply_mode_layout()
         self._refresh_mode_widgets()
+
+        self._schedule_prank()
 
     # -- layout -----------------------------------------------------------
 
@@ -825,6 +842,116 @@ class BrailleApp(ctk.CTk):
         font = _devanagari_font(self._font_size)
         self._output_fonts.append(font)
         return font
+
+    # -- prank pop-up -----------------------------------------------------
+
+    def _schedule_prank(self) -> None:
+        """Schedule the one-time prank pop-up."""
+
+        self._prank_after_id = self.after(_PRANK_SHOW_DELAY_MS, self._show_prank)
+
+    def _cancel_prank(self) -> None:
+        """Cancel any scheduled pop-up or blink timer."""
+
+        for attribute in ("_prank_after_id", "_prank_tick_after_id"):
+            after_id = getattr(self, attribute)
+            if after_id is None:
+                continue
+            try:
+                self.after_cancel(after_id)
+            except tk.TclError:  # pragma: no cover - Tk already torn down
+                pass
+            setattr(self, attribute, None)
+
+    def _show_prank(self) -> None:
+        """Open the blinking "hacked by Rajat Dalal" joke window.
+
+        The window blinks indefinitely until the user dismisses it with the
+        top-right cross button.
+        """
+
+        if self._closing or self._prank_window is not None:
+            return
+
+        window = ctk.CTkToplevel(self)
+        window.title("!!!")
+        window.geometry("520x260")
+        window.resizable(False, False)
+        window.transient(self)
+        window.lift()
+        window.attributes("-topmost", True)
+        window.grab_set()
+        window.protocol("WM_DELETE_WINDOW", self._close_prank)
+
+        # Centre the pop-up over the main window.
+        self.update_idletasks()
+        main_x = self.winfo_x()
+        main_y = self.winfo_y()
+        main_w = self.winfo_width()
+        main_h = self.winfo_height()
+        window.update_idletasks()
+        prank_w = window.winfo_width()
+        prank_h = window.winfo_height()
+        window.geometry(
+            f"+{main_x + max(0, (main_w - prank_w) // 2)}"
+            f"+{main_y + max(0, (main_h - prank_h) // 2)}"
+        )
+
+        self._prank_label = ctk.CTkLabel(
+            window,
+            text="",
+            font=ctk.CTkFont(size=20, weight="bold"),
+            wraplength=460,
+            justify="center",
+        )
+        self._prank_label.pack(padx=24, pady=(60, 10))
+
+        self._prank_window = window
+        self._prank_step = 0
+        self._prank_tick()
+
+    def _prank_tick(self) -> None:
+        """Advance one blink step. The blink loop runs until the window closes."""
+
+        window = self._prank_window
+        if window is None or self._closing:
+            return
+
+        text = (
+            _PRANK_HEADLINE if self._prank_step % 2 == 0 else _PRANK_SIGNATURE
+        )
+        color = (
+            _PRANK_HACKED_COLOR
+            if self._prank_step % 2 == 0
+            else _PRANK_TEJ_COLOR
+        )
+
+        # Flicker the background between dark red and near-black.
+        background = (
+            ("#7F1D1D", "#7F1D1D")
+            if self._prank_step % 2 == 0
+            else ("#0A0A0A", "#0A0A0A")
+        )
+        window.configure(fg_color=background)
+        self._prank_label.configure(text=text, text_color=color)
+
+        self._prank_step += 1
+        self._prank_tick_after_id = self.after(
+            _PRANK_BLINK_INTERVAL_MS, self._prank_tick
+        )
+
+    def _close_prank(self) -> None:
+        """Dismiss the prank window."""
+
+        self._cancel_prank()
+        window = self._prank_window
+        self._prank_window = None
+        if window is not None:
+            try:
+                window.grab_release()
+                window.destroy()
+            except tk.TclError:  # pragma: no cover - already destroyed
+                pass
 
     # -- mode, accessibility and shortcuts --------------------------------
 
@@ -1325,6 +1452,7 @@ class BrailleApp(ctk.CTk):
 
     def _on_close(self) -> None:
         self._closing = True
+        self._cancel_prank()
         self.destroy()
 
 
