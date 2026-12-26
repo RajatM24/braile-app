@@ -58,8 +58,8 @@ def test_contract_keeps_public_types() -> None:
 # The reference word from the specification: नमस्ते
 # ---------------------------------------------------------------------------
 def test_namaste_exact_sequence() -> None:
-    """न म स ् त े -> "नमस्ते" (the literal cells from the spec)."""
-    result = translate(["101110", "101100", "011100", "000100", "011110", "100010"])
+    """न म ् स त े -> "नमस्ते" (halant prefixes the half consonant)."""
+    result = translate(["101110", "101100", "000100", "011100", "011110", "100010"])
     assert result.hindi_text == "नमस्ते"
     assert result.unknown_cells == []
 
@@ -189,28 +189,76 @@ def test_special_consonants(dots: tuple[int, ...], letter: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Halant: postfix (project order) and prefix (classical Bharati order)
+# Halant: always prefixes and halves the FOLLOWING consonant
 # ---------------------------------------------------------------------------
 def test_halant_builds_conjunct_sa_ta() -> None:
-    """स + ् + त = स्त."""
-    result = translate([cell(2, 3, 4), cell(4), cell(2, 3, 4, 5)])
-    assert result.hindi_text == "स्त"
-
-
-def test_halant_builds_ksha_tra_jnya() -> None:
-    assert translate([cell(1, 3), cell(4), cell(1, 2, 3, 4, 6)]).hindi_text == "क्ष"
-    assert translate([cell(2, 3, 4, 5), cell(4), cell(1, 2, 3, 5)]).hindi_text == "त्र"
-    assert translate([cell(2, 4, 5), cell(4), cell(2, 5)]).hindi_text == "ज्ञ"
-
-
-def test_prefix_virama_order_is_accepted() -> None:
-    """⠈⠎⠞ (virama before स) also spells स्त."""
+    """⠈ + स + त = स्त."""
     result = translate([cell(4), cell(2, 3, 4), cell(2, 3, 4, 5)])
     assert result.hindi_text == "स्त"
 
 
-def test_halant_at_end_of_word() -> None:
-    assert translate([cell(1, 3), cell(4)]).hindi_text == "क्"
+def test_halant_builds_ksha_tra_jnya() -> None:
+    assert translate([cell(4), cell(1, 3), cell(1, 2, 3, 4, 6)]).hindi_text == "क्ष"
+    assert translate([cell(4), cell(2, 3, 4, 5), cell(1, 2, 3, 5)]).hindi_text == "त्र"
+    assert translate([cell(4), cell(2, 4, 5), cell(2, 5)]).hindi_text == "ज्ञ"
+
+
+def test_halant_never_modifies_preceding_consonant() -> None:
+    """A trailing ⠈ with no following consonant must not add ् to क."""
+    assert translate([cell(1, 3), cell(4)]).hindi_text == "क"
+
+
+def test_halant_applies_to_following_consonant_shabdacha() -> None:
+    cells = "100101 000100 110000 100110 001110 100100 001110".split()
+    result = translate(cells)
+    assert result.hindi_text == "शब्दाचा"
+    assert result.unknown_cells == []
+
+
+def test_halant_applies_to_following_consonant_ranya() -> None:
+    cells = "111010 000100 001111 101111 001110".split()
+    result = translate(cells)
+    assert result.hindi_text == "रण्या"
+    assert result.unknown_cells == []
+
+
+def test_halant_applies_to_following_consonant_olandlya() -> None:
+    cells = (
+        "101010 111000 001110 000011 110101 "
+        "000100 111000 101111 001110"
+    ).split()
+    result = translate(cells)
+    assert result.hindi_text == "ओलांडल्या"
+    assert result.unknown_cells == []
+
+
+@pytest.mark.parametrize(
+    ("cells", "expected"),
+    [
+        (
+            "000100 101100 110010 001111 010100".split(),
+            "म्हणि",
+        ),
+        (
+            "100101 110010 001110 000100 001111 101111 001110 111000 001110".split(),
+            "शहाण्याला",
+        ),
+        (
+            "111100 101001 000100 011100 011110 101000".split(),
+            "पुस्तक",
+        ),
+        (
+            "000100 011110 101111 001110 111000 001110".split(),
+            "त्याला",
+        ),
+    ],
+)
+def test_halant_keeps_working_prefix_words(
+    cells: list[str], expected: str
+) -> None:
+    result = translate(cells)
+    assert result.hindi_text == expected
+    assert result.unknown_cells == []
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +477,7 @@ def translate_with_correction(
 
 def test_correction_default_matches_explicit_true() -> None:
     cells = [
-        cell(1, 3, 4, 5), cell(1, 3, 4), cell(2, 3, 4), cell(4),
+        cell(1, 3, 4, 5), cell(1, 3, 4), cell(4), cell(2, 3, 4),
         cell(2, 3, 4, 5), cell(1, 5),
     ]
     default = bits_to_hindi(
@@ -445,11 +493,11 @@ def test_correction_default_matches_explicit_true() -> None:
     "cells",
     [
         # नमस्ते
-        [cell(1, 3, 4, 5), cell(1, 3, 4), cell(2, 3, 4), cell(4),
+        [cell(1, 3, 4, 5), cell(1, 3, 4), cell(4), cell(2, 3, 4),
          cell(2, 3, 4, 5), cell(1, 5)],
         # हिन्दी अमर किताब कोयल
         [
-            cell(1, 2, 5), cell(2, 4), cell(1, 3, 4, 5), cell(4),
+            cell(1, 2, 5), cell(2, 4), cell(4), cell(1, 3, 4, 5),
             cell(1, 4, 5), cell(3, 5), _SPACE,
             cell(1), cell(1, 3, 4), cell(1, 2, 3, 5), _SPACE,
             cell(1, 3), cell(2, 4), cell(2, 3, 4, 5), cell(3, 4, 5),
@@ -727,6 +775,83 @@ def test_russian_basic_punctuation() -> None:
     ]
 
     assert translate_lang(cells, language="ru").hindi_text == "привет, хорошо?"
+
+
+# -- Marathi-specific mapping and Braille rub-out erasure -------------------
+
+
+def test_marathi_cell_101101_maps_to_candra_o_matra() -> None:
+    result = translate_lang(
+        ["110101", "101101", "010011"],
+        language="mr",
+    )
+    assert result.hindi_text == "डॉ।"
+    assert result.unknown_cells == []
+
+
+def test_hindi_cell_101101_keeps_short_o_matra() -> None:
+    result = translate_lang(
+        ["110101", "101101", "010011"],
+        language="hi",
+    )
+    assert result.hindi_text == "डॊ।"
+    assert result.unknown_cells == []
+
+
+def test_three_consecutive_full_cells_are_stripped_as_erasure() -> None:
+    cells = [cell(1, 3), "111111", "111111", "111111", cell(1, 3, 4)]
+    result = translate(cells)
+    assert result.hindi_text == "कम"
+    assert result.unknown_cells == []
+
+
+def test_dense_5_to_6_dot_run_is_stripped_as_erasure() -> None:
+    cells = ["111110", "111111", "111101", _SPACE, cell(1, 3)]
+    result = translate(cells)
+    assert result.hindi_text == "क"
+    assert result.unknown_cells == []
+
+
+def test_dense_rubout_run_at_start_of_marathi_line_is_stripped() -> None:
+    cells = (
+        "110110 111100 111100 111111 111111 111111 "
+        "001111 111110 111111 111101 000000 "
+        "001111 100000 010011"
+    ).split()
+    result = translate_lang(cells, language="mr")
+    assert result.hindi_text == "1।"
+    assert result.unknown_cells == []
+    assert "ढ" not in result.hindi_text
+    assert "क्ष" not in result.hindi_text
+
+
+def test_erasure_between_words_keeps_single_separator() -> None:
+    cells = [
+        cell(1, 3), _SPACE,
+        "111111", "111111", "111111",
+        _SPACE, cell(1, 3, 4),
+    ]
+    result = translate(cells)
+    assert result.hindi_text == "क म"
+    assert result.unknown_cells == []
+
+
+def test_erasure_preserves_space_boundary_between_surviving_tokens() -> None:
+    cells = (
+        "100110 111111 101100 111111 111111 111110 "
+        "001111 111110 111110 111101 000000 "
+        "001110 100000 010011"
+    ).split()
+    result = translate_lang(cells, language="mr")
+    assert result.hindi_text == "दढम आअ।"
+    assert result.unknown_cells == []
+
+
+def test_dense_five_dot_run_without_full_cell_is_not_stripped() -> None:
+    cells = ["111110", "111110", "111110"]
+    result = translate_lang(cells, language="mr")
+    assert result.hindi_text == "क्षक्षक्ष"
+    assert result.unknown_cells == []
 
 
 # -- Custom tables ----------------------------------------------------------

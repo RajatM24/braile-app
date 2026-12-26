@@ -161,10 +161,10 @@ SAMPLES: tuple[SampleSpec, ...] = (
             "the Hamming-1 tie; Safe (1A) with src/data/ngram_hi.json.gz "
             "restores मिट्टी सुंदर है। exactly."
         ),
-        # Token 2 is the first ट (011111) and token 4 is the second ट.
+        # Cells 3 and 4 are the two ट cells (011111).
         # Dropping dot 4 from each gives 011011 (not a valid Hindi cell).
         dropped_dots={
-            (0, 2): frozenset({4}),
+            (0, 3): frozenset({4}),
             (0, 4): frozenset({4}),
         },
         seed=3,
@@ -206,7 +206,20 @@ def encode_hindi_text(text: str) -> list[str]:
     """Encode Hindi/Marathi Devanagari text into one line of 6-bit cells."""
 
     cells: list[str] = []
-    for char in text:
+    index = 0
+    while index < len(text):
+        char = text[index]
+        # Bharati Braille prefixes the halant before the consonant it halves:
+        # print "स् + त" becomes Braille [⠈, स, त].
+        if (
+            char in _HINDI_REVERSE_CONSONANTS
+            and index + 1 < len(text)
+            and text[index + 1] == "\u094d"
+        ):
+            cells.append(HALANT)
+            cells.append(_HINDI_REVERSE_CONSONANTS[char])
+            index += 2
+            continue
         if char == " ":
             cells.append(SPACE)
         elif char in _HINDI_REVERSE_CONSONANTS:
@@ -229,6 +242,7 @@ def encode_hindi_text(text: str) -> list[str]:
             cells.append(_HINDI_REVERSE_PUNCTUATION[char])
         else:
             raise ValueError(f"Cannot encode Hindi character {char!r} in {text!r}")
+        index += 1
     return cells
 
 
@@ -481,16 +495,16 @@ def render_embossed_page(
 def _sample_line_with_validation(spec: SampleSpec) -> list[str]:
     cells = encode_sample_line(spec)
     if spec.filename == "04_hindi_1bit_demo.png":
-        if len(cells) <= 4 or cells[2] != "011111" or cells[4] != "011111":
+        if len(cells) <= 4 or cells[3] != "011111" or cells[4] != "011111":
             raise ValueError(
-                "04_hindi_1bit_demo.png drop plan expects cells[2] and "
+                "04_hindi_1bit_demo.png drop plan expects cells[3] and "
                 f"cells[4] to be 011111; got {cells[2:5]!r}"
             )
         # Make sure the drops really produce the documented unknown cell.
-        dropped = cells[2]
+        dropped = cells[3]
         if len(dropped) != 6:
             raise ValueError("Malformed demo cell")
-        for token in (2, 4):
+        for token in (3, 4):
             source = cells[token]
             target = source[:3] + "0" + source[4:]
             if target != "011011":

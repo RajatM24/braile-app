@@ -527,13 +527,13 @@ def _render_braille_page(
 
 
 _NAMASTE = [
-    _cell(1, 3, 4, 5), _cell(1, 3, 4), _cell(2, 3, 4),
-    _cell(4), _cell(2, 3, 4, 5), _cell(1, 5),
+    _cell(1, 3, 4, 5), _cell(1, 3, 4), _cell(4), _cell(2, 3, 4),
+    _cell(2, 3, 4, 5), _cell(1, 5),
 ]
 _BHARAT = [_cell(4, 5), _cell(3, 4, 5), _cell(1, 2, 3, 5), _cell(2, 3, 4, 5)]
 _HINDI = [
-    _cell(1, 2, 5), _cell(2, 4), _cell(1, 3, 4, 5),
-    _cell(4), _cell(1, 4, 5), _cell(3, 5),
+    _cell(1, 2, 5), _cell(2, 4), _cell(4), _cell(1, 3, 4, 5),
+    _cell(1, 4, 5), _cell(3, 5),
 ]
 _AMAR = [_cell(1), _cell(1, 3, 4), _cell(1, 2, 3, 5)]
 _KITAB = [

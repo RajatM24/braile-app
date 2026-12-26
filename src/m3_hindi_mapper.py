@@ -40,9 +40,9 @@ Bharati Braille linearises the Devanagari abugida:
   (``⠅`` = क / *ka*),
 * vowels are written as full letters *after* the consonant
   (``⠅⠊`` = कि, never ``⠅`` + a print matra),
-* the halant ``⠈`` (dot 4) removes the inherent vowel, which is how
-  consonant clusters are written (``⠎⠈⠞`` = स्त, i.e. halant after the
-  consonant that loses its vowel).
+* the halant ``⠈`` (dot 4) removes the inherent vowel of the *following*
+  consonant, which is how consonant clusters are written (``⠈⠎⠞`` = स्त:
+  the halant precedes the consonant that loses its vowel).
 
 The same cell therefore means different things depending on what came
 before it: ``⠑`` is the independent vowel ए after a space but the
@@ -172,6 +172,16 @@ MATRAS: dict[str, str] = {
     _cell(1, 3, 4, 6): "\u094A",    # ॊ
     _cell(1, 3, 5): "\u094B",       # ो
     _cell(2, 4, 6): "\u094C",       # ौ
+}
+
+# Marathi uses candra-o (ॉ / ऑ) for the 101101 cell rather than short o.
+MARATHI_INDEPENDENT_VOWELS: dict[str, str] = {
+    **INDEPENDENT_VOWELS,
+    _cell(1, 3, 4, 6): "\u0911",    # ऑ
+}
+MARATHI_MATRAS: dict[str, str] = {
+    **MATRAS,
+    _cell(1, 3, 4, 6): "\u0949",    # ॉ
 }
 
 
@@ -397,6 +407,109 @@ def _as_cell_list(cells: object) -> list[object]:
         return [cells]
 
 
+def _cell_dot_count(value: object) -> int:
+    """Return raised-dot count for a well-formed cell, else ``-1``."""
+
+    if isinstance(value, str) and _is_cell(value):
+        return value.count("1")
+    return -1
+
+
+def _strip_erasure_runs(items: list[object]) -> list[object]:
+    """Remove Braille strike-out / rub-out cell runs from a line.
+
+    A run is treated as an erasure when it contains three or more consecutive
+    high-density (5-6 raised dots) cells and at least one full ``111111``
+    cell.  Requiring a full cell keeps legitimate 5-dot Marathi clusters from
+    being mistaken for strike-outs.  The run is then extended over immediately
+    adjacent 4+ dot cells in the same word so a dense struck-out cluster like
+    ``गपपढढढणक्षढष`` is removed as a whole rather than leaving surrounding
+    fragments.  Spaces adjacent to a removed span are trimmed only at line
+    edges or when duplicated, preserving a single boundary between surviving
+    tokens on both sides.
+    """
+
+    count = len(items)
+    if count < 3:
+        return items
+    dot_counts = [_cell_dot_count(item) for item in items]
+    drop = [False] * count
+
+    index = 0
+    while index < count:
+        if dot_counts[index] < 5:
+            index += 1
+            continue
+        run_end = index
+        while run_end < count and dot_counts[run_end] >= 5:
+            run_end += 1
+        if run_end - index < 3 or not any(
+            items[position] == "111111" for position in range(index, run_end)
+        ):
+            index = run_end
+            continue
+
+        span_start = index
+        span_end = run_end
+        while span_start > 0 and dot_counts[span_start - 1] >= 4:
+            span_start -= 1
+        while span_end < count and dot_counts[span_end] >= 4:
+            span_end += 1
+        for position in range(span_start, span_end):
+            drop[position] = True
+        index = run_end
+
+    if not any(drop):
+        return items
+
+    def _surviving_token(start: int, end: int) -> bool:
+        return any(
+            not drop[position] and items[position] != SPACE
+            for position in range(start, end)
+        )
+
+    drop_separator = [False] * count
+    position = 0
+    while position < count:
+        if not drop[position]:
+            position += 1
+            continue
+        span_start = position
+        while position < count and drop[position]:
+            position += 1
+        span_end = position
+
+        survives_before = _surviving_token(0, span_start)
+        survives_after = _surviving_token(span_end, count)
+        prev_is_space = (
+            span_start > 0
+            and items[span_start - 1] == SPACE
+            and dot_counts[span_start - 1] == 0
+        )
+        next_is_space = (
+            span_end < count
+            and items[span_end] == SPACE
+            and dot_counts[span_end] == 0
+        )
+
+        if not survives_before and prev_is_space:
+            drop_separator[span_start - 1] = True
+        if not survives_after and next_is_space:
+            drop_separator[span_end] = True
+        if not survives_before and next_is_space:
+            drop_separator[span_end] = True
+        if not survives_after and prev_is_space:
+            drop_separator[span_start - 1] = True
+        if survives_before and survives_after and prev_is_space and next_is_space:
+            drop_separator[span_end] = True
+
+    return [
+        item
+        for position, item in enumerate(items)
+        if not drop[position] and not drop_separator[position]
+    ]
+
+
 def _hamming_neighbours(cell: str) -> list[str]:
     """Return all 6-bit patterns exactly one bit away from ``cell``."""
 
@@ -440,13 +553,11 @@ def _context_score(
     if cell in MATRAS:
         return 3 if after_consonant else 2
     if cell == HALANT:
-        if after_consonant:
-            return 3
         if following is not None and (
             following in CONSONANTS
             or following in _PREFIX_CONSONANT_FOLLOWERS
         ):
-            return 2
+            return 3
         return None
     # Vowel cells double as independent letters at a word boundary, so they
     # are legal there.  Only a bare combining sign with no base consonant
@@ -526,9 +637,8 @@ class _LineDecoder:
     State:
         after_consonant -- last output was a consonant, so a vowel cell is a
                            dependent matra and ⠁ is the inherent vowel.
-        pending_virama  -- a halant appeared where no consonant preceded it,
-                           so it applies as a prefix to the next consonant
-                           (classical Bharati order: ⠈⠎ = स्).
+        pending_virama  -- a halant was read and applies as a prefix to the
+                           next consonant (Bharati order: ⠈⠎ = स्).
         numeric         -- inside a ⠼ ... number run.
         word_start      -- at a word boundary, the only place ⠼ is a number
                            sign.
@@ -543,6 +653,8 @@ class _LineDecoder:
         "_correction_mode",
         "_model",
         "_valid_cells",
+        "_independent_vowels",
+        "_matras",
         "after_consonant",
         "pending_virama",
         "numeric",
@@ -570,6 +682,12 @@ class _LineDecoder:
             else None
         )
         self._valid_cells = _ALL_VALID_CELLS
+        if language == "mr":
+            self._independent_vowels = MARATHI_INDEPENDENT_VOWELS
+            self._matras = MARATHI_MATRAS
+        else:
+            self._independent_vowels = INDEPENDENT_VOWELS
+            self._matras = MATRAS
         self.after_consonant = False
         self.pending_virama = False
         self.numeric = False
@@ -614,8 +732,12 @@ class _LineDecoder:
             return CONSONANTS[cell]
         if cell == VOWEL_A:
             return "" if self.after_consonant else "अ"
-        if cell in MATRAS:
-            return MATRAS[cell] if self.after_consonant else INDEPENDENT_VOWELS[cell]
+        if cell in self._matras:
+            return (
+                self._matras[cell]
+                if self.after_consonant
+                else self._independent_vowels[cell]
+            )
         return ""
 
     def _right_context(
@@ -715,6 +837,7 @@ class _LineDecoder:
     def _write(self, text: str) -> None:
         """Append plain text that does not change the consonant state."""
         self._out.append(text)
+        self.pending_virama = False
         self.word_start = False
 
     def _write_consonant(self, text: str) -> None:
@@ -732,6 +855,7 @@ class _LineDecoder:
         """Append a vowel / matra / nasal sign, ending consonant context."""
         self._out.append(text)
         self.after_consonant = False
+        self.pending_virama = False
         self.word_start = False
 
     def _write_punctuation(self, text: str) -> None:
@@ -750,7 +874,7 @@ class _LineDecoder:
     # -- main loop --------------------------------------------------------
     def decode(self, cells: object) -> str:
         """Decode one line of cells and return the Devanagari string."""
-        items = _as_cell_list(cells)
+        items = _strip_erasure_runs(_as_cell_list(cells))
 
         count = len(items)
         index = 0
@@ -806,16 +930,11 @@ class _LineDecoder:
 
             # ---- 3. halant / virama ------------------------------------
             if cell == HALANT:
-                if self.after_consonant:
-                    self._out.append(VIRAMA)   # postfix: स + ्
-                    self.after_consonant = False
-                else:
-                    following = peek(1)
-                    # A prefix virama is only legal when a consonant follows.
-                    if following is None or following not in CONSONANTS:
-                        if self._try_correction(items, index, cell, following):
-                            continue
-                    self.pending_virama = True  # prefix: ⠈⠎ = स्
+                # Bharati halant is always a prefix for the NEXT consonant:
+                # श + ⠈ + ब = श + ब्, never श् + ब.  A following unknown cell
+                # may still be repaired into that half consonant.
+                self.pending_virama = True
+                self.after_consonant = False
                 self.word_start = False
                 index += 1
                 continue
@@ -900,12 +1019,12 @@ class _LineDecoder:
                     self._write("अ")
                 index += 1
                 continue
-            matra = MATRAS.get(cell)
+            matra = self._matras.get(cell)
             if matra is not None:
                 if self.after_consonant:
                     self._write_coda(matra)
                 else:
-                    self._write_coda(INDEPENDENT_VOWELS[cell])
+                    self._write_coda(self._independent_vowels[cell])
                 index += 1
                 continue
 
