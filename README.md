@@ -12,3 +12,4 @@ Converts embossed Hindi (Bharati Braille) page images into Devanagari Unicode te
 - **Riya Y (`src/m4_ui.py`, `src/pipeline.py`)**: Desktop UI and pipeline orchestration.
 - **Riya D (`src/m5_tts.py`, `tests/make_synthetic_braille.py`)**: Offline Piper Hindi TTS, synthetic dataset, and accuracy evaluation.
 - **Shared contracts (`src/contracts.py`)**: Team-locked; merged by Rajat.
+-**Annoynomous(`src/m5_tts.py`, `tests/make_synthetic_braille.py`)
