@@ -786,3 +786,31 @@ def test_custom_table_must_be_a_mapping() -> None:
             [cell(1)],
             custom_table=[(cell(1), "A")],  # type: ignore[arg-type]
         )
+
+
+# -- Correction modes and language isolation --------------------------------
+
+
+@pytest.mark.parametrize("mode", ["full", "unknown-mode"])
+def test_invalid_correction_mode_raises_value_error(mode: str) -> None:
+    with pytest.raises(ValueError, match="Unsupported correction mode"):
+        bits_to_hindi(
+            GridResult(lines=[[cell(1, 3)]], annotated_image=_IMAGE),
+            correction_mode=mode,
+        )
+
+
+def test_marathi_without_model_falls_back_to_rules(tmp_path) -> None:
+    unknown = cell(2, 3, 5, 6)
+    result = bits_to_hindi(
+        GridResult(
+            lines=[[cell(1, 3), unknown, cell(1, 2, 3)]],
+            annotated_image=_IMAGE,
+        ),
+        language="mr",
+        correction_mode="safe",
+        model_dir=tmp_path,
+    )
+
+    assert result.hindi_text == "कल"
+    assert result.unknown_cells == [unknown]

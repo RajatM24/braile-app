@@ -808,6 +808,55 @@ def test_skip_tts_never_calls_speech_even_with_model(
 
 
 # ---------------------------------------------------------------------------
+# Correction-mode forwarding
+# ---------------------------------------------------------------------------
+
+
+def test_correction_mode_is_forwarded_to_m3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image_path = _write_blank_image(tmp_path / "page.png")
+    observed: list[str] = []
+
+    def fake_bits_to_hindi(
+        grid_result: GridResult,
+        enable_correction: bool = True,
+        language: str = "hi",
+        correction_mode: str = "safe",
+    ) -> TranslationResult:
+        observed.append(correction_mode)
+        return TranslationResult(hindi_text="")
+
+    monkeypatch.setattr(pipeline, "bits_to_hindi", fake_bits_to_hindi)
+
+    pipeline.run_ocr_timed(image_path, correction_mode="rules")
+    pipeline.run_pipeline_timed(
+        image_path,
+        output_wav=tmp_path / "out.wav",
+        model_path=tmp_path / "missing.onnx",
+        skip_tts=True,
+        correction_mode="safe",
+    )
+    pipeline.run_pipeline(
+        image_path,
+        output_wav=tmp_path / "out.wav",
+        model_path=tmp_path / "missing.onnx",
+        skip_tts=True,
+        correction_mode="safe",
+    )
+
+    assert observed == ["rules", "safe", "safe"]
+
+
+def test_pipeline_rejects_removed_full_correction_mode(tmp_path: Path) -> None:
+    image_path = _write_blank_image(tmp_path / "page.png")
+
+    with pytest.raises(ValueError, match="Unsupported correction mode"):
+        pipeline.run_ocr_timed(image_path, correction_mode="full")
+
+
+# ---------------------------------------------------------------------------
 # Headless UI import
 # ---------------------------------------------------------------------------
 

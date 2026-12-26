@@ -19,6 +19,7 @@ future CLI can share exactly the same processing path.
 
 from __future__ import annotations
 
+import inspect
 import time
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from src.contracts import (
 )
 from src.m1_dot_detect import detect_dots
 from src.m2_grid_cells import dots_to_cells
+from src.m3_corrector import DEFAULT_CORRECTION_MODE
 from src.m3_hindi_mapper import bits_to_hindi
 from src.m5_tts import speak_hindi
 
@@ -69,6 +71,34 @@ def _elapsed_ms(started_at: float) -> float:
     return float((time.perf_counter() - started_at) * 1000.0)
 
 
+def _accepts_correction_mode(func: object) -> bool:
+    """Whether *func* can receive a ``correction_mode=`` keyword."""
+
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):  # pragma: no cover - builtins etc.
+        return False
+    for parameter in signature.parameters.values():
+        if parameter.name == "correction_mode":
+            return True
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
+def _correction_kwargs(func: object, correction_mode: str) -> dict[str, str]:
+    """Forward ``correction_mode`` while staying compatible with old fakes.
+
+    Older test doubles may not accept the new keyword.  For the default mode,
+    omitting it is behaviourally identical; non-default modes are always
+    forwarded so invalid values still raise from the real decoder.
+    """
+
+    if correction_mode != DEFAULT_CORRECTION_MODE or _accepts_correction_mode(func):
+        return {"correction_mode": correction_mode}
+    return {}
+
+
 def run_ocr_timed(
     image_path: Path,
     *,
@@ -76,6 +106,7 @@ def run_ocr_timed(
     use_physical_lattice: bool = True,
     enable_correction: bool = True,
     language: str = "hi",
+    correction_mode: str = DEFAULT_CORRECTION_MODE,
 ) -> tuple[
     tuple[DotDetectionResult, GridResult, TranslationResult],
     TimingDict,
@@ -123,6 +154,7 @@ def run_ocr_timed(
         grid_res,
         enable_correction=enable_correction,
         language=language,
+        **_correction_kwargs(bits_to_hindi, correction_mode),
     )
     m3_ms = _elapsed_ms(m3_started)
 
@@ -143,6 +175,7 @@ def run_pipeline_timed(
     enable_correction: bool = True,
     skip_tts: bool = False,
     language: str = "hi",
+    correction_mode: str = DEFAULT_CORRECTION_MODE,
 ) -> tuple[PipelineResult, TimingDict]:
     """Run the full pipeline and return its results together with timings.
 
@@ -193,6 +226,7 @@ def run_pipeline_timed(
         use_physical_lattice=use_physical_lattice,
         enable_correction=enable_correction,
         language=language,
+        **_correction_kwargs(run_ocr_timed, correction_mode),
     )
 
     # Audio/TTS is optional: the UI currently runs OCR-only while the Piper
@@ -234,6 +268,7 @@ def run_pipeline(
     enable_correction: bool = True,
     skip_tts: bool = False,
     language: str = "hi",
+    correction_mode: str = DEFAULT_CORRECTION_MODE,
 ) -> PipelineResult:
     """Run end-to-end Braille OCR and optional offline speech generation.
 
@@ -268,5 +303,6 @@ def run_pipeline(
         enable_correction=enable_correction,
         skip_tts=skip_tts,
         language=language,
+        **_correction_kwargs(run_pipeline_timed, correction_mode),
     )
     return results

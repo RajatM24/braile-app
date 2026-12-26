@@ -19,6 +19,8 @@ Multi-language support
 
 * ``"hi"`` (default) -- Bharati Braille Hindi Grade 1, with the full
   Devanagari state machine and 1-bit orthographic corrector described below.
+* ``"mr"`` -- Marathi Devanagari using the same Bharati tables, with its own
+  independent N-gram model lookup (never shared with Hindi).
 * ``"en"`` -- standard English Grade 1 Braille (``en-us-g1``): letters
   ``a``-``z``, digits after the number sign ``⠼``, dot-6 capital indicator,
   basic punctuation and spaces.
@@ -76,9 +78,24 @@ Hamming-distance-1 neighbours, scores them with the current Devanagari state,
 and applies a repair only when exactly one candidate is both valid and
 grammatical.  Ambiguous repairs are never guessed: the original cell stays in
 ``unknown_cells``.  Clean text decodes identically with the flag on or off.
+
+``correction_mode`` selects ``"rules"`` (historical deterministic repair) or
+``"safe"`` (Level 1A, default: N-gram context tie-breaking for unknown cells
+only).  N-gram tables are looked up strictly per active language through
+:mod:`src.m3_corrector`.
 """
 
+from pathlib import Path
+
 from src.contracts import GridResult, TranslationResult
+from src.m3_corrector import (
+    DEFAULT_CORRECTION_MODE,
+    NgramModel,
+    correct_unknown_cell,
+    get_ngram_model,
+    hamming_neighbours,
+    validate_correction_mode,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +351,7 @@ ALPHABETIC_PUNCTUATION: dict[str, str] = {
     _cell(3): "'",          # ⠄ apostrophe
 }
 
-_SUPPORTED_LANGUAGES = frozenset({"hi", "en", "ru"})
+_SUPPORTED_LANGUAGES = frozenset({"hi", "mr", "en", "ru"})
 
 
 
@@ -383,11 +400,7 @@ def _as_cell_list(cells: object) -> list[object]:
 def _hamming_neighbours(cell: str) -> list[str]:
     """Return all 6-bit patterns exactly one bit away from ``cell``."""
 
-    neighbours: list[str] = []
-    for position in range(6):
-        flipped = "1" if cell[position] == "0" else "0"
-        neighbours.append(cell[:position] + flipped + cell[position + 1 :])
-    return neighbours
+    return hamming_neighbours(cell)
 
 
 def _unique_valid_neighbour(cell: str, valid_cells: frozenset[str]) -> str | None:
@@ -526,23 +539,141 @@ class _LineDecoder:
         "_unknown",
         "_enable_correction",
         "_corrected_indices",
+        "_language",
+        "_correction_mode",
+        "_model",
+        "_valid_cells",
         "after_consonant",
         "pending_virama",
         "numeric",
         "word_start",
     )
 
-    def __init__(self, unknown: list[str], enable_correction: bool = True) -> None:
+    def __init__(
+        self,
+        unknown: list[str],
+        enable_correction: bool = True,
+        *,
+        language: str = "hi",
+        correction_mode: str = DEFAULT_CORRECTION_MODE,
+        model: NgramModel | None = None,
+    ) -> None:
         self._out: list[str] = []
         self._unknown = unknown
         self._enable_correction = enable_correction
         self._corrected_indices: set[int] = set()
+        self._language = language
+        self._correction_mode = validate_correction_mode(correction_mode)
+        self._model = (
+            model
+            if (model is not None and getattr(model, "language", None) == language)
+            else None
+        )
+        self._valid_cells = _ALL_VALID_CELLS
         self.after_consonant = False
         self.pending_virama = False
         self.numeric = False
         self.word_start = True
 
     # -- error correction -------------------------------------------------
+    def _candidate_text(self, cell: str, following: str | None) -> str:
+        """Return the decoded text *cell* would produce in the current state."""
+
+        if self.numeric:
+            if cell in DIGITS:
+                return DIGITS[cell]
+            if cell == DECIMAL_POINT:
+                return "."
+        if cell == SPACE:
+            return " "
+        if cell == HALANT:
+            return VIRAMA
+        if cell == NUMBER_SIGN:
+            if self.word_start and following in DIGITS:
+                return ""
+            return CONSONANTS.get(cell, "")
+        if cell == POINTING or cell == VISARGA:
+            if following is not None:
+                vowel = PREFIX_VOWELS.get((cell, following))
+                if vowel is not None:
+                    independent, matra = vowel
+                    return matra if self.after_consonant else independent
+                consonant = PREFIX_CONSONANTS.get((cell, following))
+                if consonant is not None:
+                    return consonant
+            return "ः" if cell == VISARGA else ""
+        if cell == ANUSVARA:
+            return "ं"
+        if cell == CHANDRABINDU:
+            return "ँ"
+        if cell == DANDA:
+            return "।"
+        if cell in PUNCTUATION:
+            return PUNCTUATION[cell]
+        if cell in CONSONANTS:
+            return CONSONANTS[cell]
+        if cell == VOWEL_A:
+            return "" if self.after_consonant else "अ"
+        if cell in MATRAS:
+            return MATRAS[cell] if self.after_consonant else INDEPENDENT_VOWELS[cell]
+        return ""
+
+    def _right_context(
+        self,
+        items: list[object],
+        start_index: int,
+        max_chars: int = 2,
+    ) -> str:
+        """Decode a short lookahead for N-gram right context."""
+
+        if start_index >= len(items):
+            return ""
+        preview = _LineDecoder(
+            [],
+            enable_correction=False,
+            language=self._language,
+            correction_mode="rules",
+        )
+        preview.after_consonant = self.after_consonant
+        preview.pending_virama = self.pending_virama
+        preview.numeric = self.numeric
+        preview.word_start = self.word_start
+        try:
+            return preview.decode(items[start_index : start_index + 8])[:max_chars]
+        except Exception:  # pragma: no cover - defensive context preview
+            return ""
+
+    def _correction_candidates(
+        self,
+        cell: str,
+        following: str | None,
+    ) -> tuple[dict[str, str], str | None]:
+        """Build grammar-legal candidate texts and the deterministic pick."""
+
+        candidate_texts: dict[str, str] = {}
+        best_score = -1
+        winners: list[str] = []
+        for candidate in hamming_neighbours(cell):
+            if candidate not in self._valid_cells:
+                continue
+            score = _context_score(
+                candidate,
+                after_consonant=self.after_consonant,
+                word_start=self.word_start,
+                numeric=self.numeric,
+                following=following,
+            )
+            if score is None or score < 2:
+                continue
+            candidate_texts[candidate] = self._candidate_text(candidate, following)
+            if score > best_score:
+                best_score = score
+                winners = [candidate]
+            elif score == best_score:
+                winners.append(candidate)
+        rules_candidate = winners[0] if len(winners) == 1 else None
+        return candidate_texts, rules_candidate
+
     def _try_correction(
         self,
         items: list[object],
@@ -550,7 +681,7 @@ class _LineDecoder:
         cell: str,
         following: str | None,
     ) -> bool:
-        """Replace ``items[index]`` with a unique 1-bit repair when safe.
+        """Replace ``items[index]`` with a 1-bit repair when safe.
 
         Returns ``True`` when the cell was repaired.  The caller then re-runs
         the main loop at the same index so the repaired cell is decoded with
@@ -561,12 +692,19 @@ class _LineDecoder:
             return False
 
         self._corrected_indices.add(index)
-        candidate = _correct_cell(
+        candidate_texts, rules_candidate = self._correction_candidates(
+            cell, following
+        )
+        candidate = correct_unknown_cell(
             cell,
-            after_consonant=self.after_consonant,
-            word_start=self.word_start,
-            numeric=self.numeric,
-            following=following,
+            language=self._language,
+            valid_cells=self._valid_cells,
+            mode=self._correction_mode,
+            model=self._model,
+            candidate_texts=candidate_texts,
+            rules_candidate=rules_candidate,
+            left_context="".join(self._out)[-2:],
+            right_context=self._right_context(items, index + 1),
         )
         if candidate is None or candidate == cell:
             return False
@@ -800,6 +938,9 @@ class _AlphabeticLineDecoder:
         "_letters",
         "_punctuation",
         "_valid_cells",
+        "_language",
+        "_correction_mode",
+        "_model",
         "numeric",
         "capitalize_next",
     )
@@ -810,6 +951,10 @@ class _AlphabeticLineDecoder:
         enable_correction: bool,
         letters: dict[str, str],
         punctuation: dict[str, str],
+        *,
+        language: str = "en",
+        correction_mode: str = DEFAULT_CORRECTION_MODE,
+        model: NgramModel | None = None,
     ) -> None:
         self._out: list[str] = []
         self._unknown = unknown
@@ -818,8 +963,46 @@ class _AlphabeticLineDecoder:
         self._letters = letters
         self._punctuation = punctuation
         self._valid_cells = frozenset({*letters, *punctuation})
+        self._language = language
+        self._correction_mode = validate_correction_mode(correction_mode)
+        self._model = (
+            model
+            if (model is not None and getattr(model, "language", None) == language)
+            else None
+        )
         self.numeric = False
         self.capitalize_next = False
+
+    def _symbol_text(self, cell: str) -> str:
+        letter = self._letters.get(cell)
+        if letter is not None:
+            return letter
+        return self._punctuation.get(cell, "")
+
+    def _right_context(
+        self,
+        items: list[object],
+        start_index: int,
+        max_chars: int = 2,
+    ) -> str:
+        """Decode a short lookahead for N-gram right context."""
+
+        if start_index >= len(items):
+            return ""
+        preview = _AlphabeticLineDecoder(
+            [],
+            False,
+            self._letters,
+            self._punctuation,
+            language=self._language,
+            correction_mode="rules",
+        )
+        preview.numeric = self.numeric
+        preview.capitalize_next = self.capitalize_next
+        try:
+            return preview.decode(items[start_index : start_index + 8])[:max_chars]
+        except Exception:  # pragma: no cover - defensive context preview
+            return ""
 
     def _try_correction(
         self,
@@ -827,13 +1010,32 @@ class _AlphabeticLineDecoder:
         index: int,
         cell: str,
     ) -> bool:
-        """Replace an unknown cell with its unique 1-bit valid neighbour."""
+        """Try a 1-bit repair for an unknown cell under the active mode."""
 
         if not self._enable_correction or index in self._corrected_indices:
             return False
 
         self._corrected_indices.add(index)
-        candidate = _unique_valid_neighbour(cell, self._valid_cells)
+        neighbours = [
+            candidate
+            for candidate in hamming_neighbours(cell)
+            if candidate in self._valid_cells
+        ]
+        rules_candidate = neighbours[0] if len(neighbours) == 1 else None
+        candidate_texts = {
+            neighbour: self._symbol_text(neighbour) for neighbour in neighbours
+        }
+        candidate = correct_unknown_cell(
+            cell,
+            language=self._language,
+            valid_cells=self._valid_cells,
+            mode=self._correction_mode,
+            model=self._model,
+            candidate_texts=candidate_texts,
+            rules_candidate=rules_candidate,
+            left_context="".join(self._out)[-2:],
+            right_context=self._right_context(items, index + 1),
+        )
         if candidate is None or candidate == cell:
             return False
         items[index] = candidate
@@ -963,13 +1165,13 @@ def _normalise_language(language: object) -> str:
     if not isinstance(language, str):
         raise ValueError(
             "Unsupported language code: "
-            f"{language!r}. Supported: 'hi', 'en', 'ru'."
+            f"{language!r}. Supported: 'hi', 'mr', 'en', 'ru'."
         )
     code = language.strip().lower()
     if code not in _SUPPORTED_LANGUAGES:
         raise ValueError(
             f"Unsupported language code: {language!r}. "
-            "Supported: 'hi', 'en', 'ru'."
+            "Supported: 'hi', 'mr', 'en', 'ru'."
         )
     return code
 
@@ -1004,36 +1206,48 @@ def bits_to_hindi(
     enable_correction: bool = True,
     language: str = "hi",
     custom_table: dict[str, str] | None = None,
+    correction_mode: str = DEFAULT_CORRECTION_MODE,
+    model_dir: Path | None = None,
 ) -> TranslationResult:
     """Convert 6-bit Braille cell lines into UTF-8 text.
 
     Args:
         grid: Cell lines produced by :func:`src.m2_grid_cells.dots_to_cells`.
-        enable_correction: When ``True`` (default) apply the conservative
-            1-bit Hamming-distance orthographic corrector to unknown cells and
+        enable_correction: When ``True`` (default) apply conservative 1-bit
+            Hamming-distance orthographic correction to unknown cells and
             illegal sequences.  When ``False`` decode exactly what is present,
             reporting every unmapped cell in ``unknown_cells`` (ablation mode).
-            Clean, uncorrupted text is identical under both settings.  For
-            ``"en"`` / ``"ru"`` an unknown cell is repaired only when exactly
-            one Hamming-1 neighbour is a valid symbol in that language.
+            Clean, uncorrupted text is identical under both settings.
         language: Built-in table to use: ``"hi"`` (default, Bharati Braille
-            Hindi Grade 1), ``"en"`` (English Grade 1) or ``"ru"`` (Russian
-            Grade 1).  Any other value raises :class:`ValueError`.
+            Hindi Grade 1), ``"mr"`` (Marathi Devanagari), ``"en"`` (English
+            Grade 1) or ``"ru"`` (Russian Grade 1).  Any other value raises
+            :class:`ValueError`.
         custom_table: Optional ``{6-bit cell: text}`` mapping.  When given it
-            overrides the built-in table for ``language`` and decodes cells
-            literally; unmapped cells are reported in ``unknown_cells``.
+            overrides the built-in table for ``language``, decodes cells
+            literally and never consults built-in N-gram models.
+        correction_mode: ``"rules"`` or ``"safe"`` (Level 1A, default).
+            Invalid values raise :class:`ValueError`.
+        model_dir: Optional override for the directory containing
+            ``ngram_<language>.json.gz`` tables (defaults to ``src/data``).
 
     Returns:
         :class:`TranslationResult` whose ``hindi_text`` holds the decoded text
         for the selected language.
     """
 
+    mode = validate_correction_mode(correction_mode)
     code = _normalise_language(language)
     table = (
         _prepare_custom_table(custom_table)
         if custom_table is not None
         else None
     )
+
+    model: NgramModel | None = None
+    if enable_correction and table is None and mode == "safe":
+        # Strictly keyed to the exact active language; never falls back to
+        # another language's table.
+        model = get_ngram_model(code, model_dir)
 
     unknown: list[str] = []
     lines = getattr(grid, "lines", None) or []
@@ -1044,15 +1258,33 @@ def bits_to_hindi(
         decoder: _LineDecoder | _AlphabeticLineDecoder | _TableLineDecoder
         if table is not None:
             decoder = _TableLineDecoder(unknown, table)
-        elif code == "hi":
-            decoder = _LineDecoder(unknown, enable_correction)
+        elif code in ("hi", "mr"):
+            decoder = _LineDecoder(
+                unknown,
+                enable_correction,
+                language=code,
+                correction_mode=mode,
+                model=model,
+            )
         elif code == "en":
             decoder = _AlphabeticLineDecoder(
-                unknown, enable_correction, ENGLISH_LETTERS, ALPHABETIC_PUNCTUATION
+                unknown,
+                enable_correction,
+                ENGLISH_LETTERS,
+                ALPHABETIC_PUNCTUATION,
+                language="en",
+                correction_mode=mode,
+                model=model,
             )
         else:
             decoder = _AlphabeticLineDecoder(
-                unknown, enable_correction, RUSSIAN_LETTERS, ALPHABETIC_PUNCTUATION
+                unknown,
+                enable_correction,
+                RUSSIAN_LETTERS,
+                ALPHABETIC_PUNCTUATION,
+                language="ru",
+                correction_mode=mode,
+                model=model,
             )
         decoded_lines.append(decoder.decode(line or []))
 

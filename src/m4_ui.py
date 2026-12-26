@@ -49,6 +49,7 @@ from src.contracts import (
     GridResult,
     TranslationResult,
 )
+from src.m3_corrector import has_ngram_model, validate_correction_mode
 from src.m5_tts import play_wav
 from src.pipeline import run_pipeline_timed
 
@@ -80,11 +81,13 @@ _ERROR_COLOR = ("#B91C1C", "#F87171")
 
 _LANGUAGE_LABELS = (
     "Hindi (Bharati)",
+    "Marathi (Bharati)",
     "English (Grade 1)",
     "Russian (Grade 1)",
 )
 _LANGUAGE_CODES = {
     "Hindi (Bharati)": "hi",
+    "Marathi (Bharati)": "mr",
     "English (Grade 1)": "en",
     "Russian (Grade 1)": "ru",
 }
@@ -101,6 +104,13 @@ _FONT_STEP = 2
 _DEFAULT_FONT_SIZE = 24
 
 _OVERLAY_TABS = ("Dot Detection", "6-Bit Grid")
+
+_CORRECTION_MODE_LABELS = ("Rules", "Safe (1A)")
+_CORRECTION_MODE_TO_CODE = {
+    "Rules": "rules",
+    "Safe (1A)": "safe",
+}
+_DEFAULT_CORRECTION_MODE_LABEL = "Safe (1A)"
 
 
 # ---------------------------------------------------------------------------
@@ -145,11 +155,14 @@ def resolve_algorithm_flags(
     use_dipole_pairing: bool,
     use_physical_lattice: bool,
     enable_correction: bool,
+    *,
+    consumer_auto_fix: bool = True,
 ) -> dict[str, bool]:
     """Resolve effective OCR flags for *mode*.
 
-    Consumer mode always forces all three optimal stages on; Showcase mode
-    respects the user's live ablation-toggle values.
+    Consumer mode always forces the two optimal detection stages on and uses
+    its own "Auto-fix uncertain dots" switch for correction.  Showcase mode
+    respects the user's independent live ablation-toggle values.
     """
 
     mode = _validate_mode(mode)
@@ -157,13 +170,31 @@ def resolve_algorithm_flags(
         return {
             "use_dipole_pairing": True,
             "use_physical_lattice": True,
-            "enable_correction": True,
+            "enable_correction": bool(consumer_auto_fix),
         }
     return {
         "use_dipole_pairing": bool(use_dipole_pairing),
         "use_physical_lattice": bool(use_physical_lattice),
         "enable_correction": bool(enable_correction),
     }
+
+
+def resolve_correction_mode(
+    mode: str,
+    *,
+    consumer_auto_fix: bool = True,
+    showcase_mode: str = "safe",
+) -> str:
+    """Resolve the correction mode code for *mode*.
+
+    Consumer View only uses ``"safe"`` (Level 1A).  Showcase View uses its own
+    independent selector value.
+    """
+
+    mode = _validate_mode(mode)
+    if mode == _MODE_CONSUMER:
+        return "safe"
+    return validate_correction_mode(showcase_mode)
 
 
 def clamp_font_size(size: int) -> int:
@@ -334,6 +365,10 @@ class BrailleApp(ctk.CTk):
         self.dipole_var = ctk.BooleanVar(value=True)
         self.lattice_var = ctk.BooleanVar(value=True)
         self.correction_var = ctk.BooleanVar(value=True)
+        self.consumer_auto_fix_var = ctk.BooleanVar(value=True)
+        self.showcase_correction_mode_var = tk.StringVar(
+            value=_DEFAULT_CORRECTION_MODE_LABEL
+        )
         self.language_var = tk.StringVar(value=_DEFAULT_LANGUAGE_LABEL)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -341,6 +376,8 @@ class BrailleApp(ctk.CTk):
         self._build_header()
         self._build_status_bar()
         self._build_views()
+        self.language_var.trace_add("write", self._on_language_var_changed)
+        self.correction_var.trace_add("write", self._on_correction_var_changed)
         self._bind_shortcuts()
         self._apply_mode_layout()
         self._refresh_mode_widgets()
@@ -555,6 +592,14 @@ class BrailleApp(ctk.CTk):
         )
         self.consumer_save_text_button.pack(side="left", padx=4)
 
+        self.consumer_auto_fix_switch = ctk.CTkSwitch(
+            secondary,
+            text="Auto-fix uncertain dots",
+            variable=self.consumer_auto_fix_var,
+            font=ctk.CTkFont(size=12),
+        )
+        self.consumer_auto_fix_switch.pack(side="left", padx=(12, 0))
+
         content = ctk.CTkFrame(view, fg_color="transparent")
         content.pack(fill="both", expand=True)
         content.grid_rowconfigure(0, weight=1)
@@ -710,15 +755,47 @@ class BrailleApp(ctk.CTk):
             settings,
             text="1-Bit Hindi Context Autocorrect (m3)",
             variable=self.correction_var,
+            command=self._update_showcase_correction_controls,
             font=ctk.CTkFont(size=12),
         )
         self.correction_checkbox.grid(
-            row=2, column=0, sticky="w", padx=12, pady=(2, 10)
+            row=2, column=0, sticky="w", padx=12, pady=(2, 2)
+        )
+
+        correction_mode_row = ctk.CTkFrame(settings, fg_color="transparent")
+        correction_mode_row.grid(
+            row=2, column=1, sticky="w", padx=12, pady=(2, 2)
+        )
+        correction_mode_label = ctk.CTkLabel(
+            correction_mode_row,
+            text="Correction Mode:",
+            font=ctk.CTkFont(size=12),
+        )
+        correction_mode_label.pack(side="left", padx=(0, 6))
+
+        self.correction_mode_selector = ctk.CTkSegmentedButton(
+            correction_mode_row,
+            values=list(_CORRECTION_MODE_LABELS),
+            variable=self.showcase_correction_mode_var,
+            height=26,
+            font=ctk.CTkFont(size=12),
+        )
+        self.correction_mode_selector.pack(side="left")
+
+        self.ngram_status_label = ctk.CTkLabel(
+            settings,
+            text="N-gram table: Rules Fallback",
+            anchor="w",
+            font=ctk.CTkFont(size=11),
+            text_color=("#4B5563", "#9CA3AF"),
+        )
+        self.ngram_status_label.grid(
+            row=3, column=0, sticky="w", padx=12, pady=(2, 10)
         )
 
         language_row = ctk.CTkFrame(settings, fg_color="transparent")
         language_row.grid(
-            row=2, column=1, sticky="w", padx=12, pady=(2, 10)
+            row=3, column=1, sticky="w", padx=12, pady=(2, 10)
         )
 
         language_label = ctk.CTkLabel(
@@ -828,6 +905,27 @@ class BrailleApp(ctk.CTk):
 
     # -- mode, accessibility and shortcuts --------------------------------
 
+    def _on_language_var_changed(self, *_args: object) -> None:
+        self._refresh_ngram_status()
+
+    def _on_correction_var_changed(self, *_args: object) -> None:
+        self._update_showcase_correction_controls()
+
+    def _refresh_ngram_status(self) -> None:
+        label = getattr(self, "ngram_status_label", None)
+        if label is None:
+            return
+        code = _LANGUAGE_CODES.get(self.language_var.get(), "hi")
+        status = "Installed" if has_ngram_model(code) else "Rules Fallback"
+        label.configure(text=f"N-gram table ({code}): {status}")
+
+    def _update_showcase_correction_controls(self) -> None:
+        selector = getattr(self, "correction_mode_selector", None)
+        if selector is None:
+            return
+        state = "normal" if bool(self.correction_var.get()) else "disabled"
+        selector.configure(state=state)
+
     def _apply_mode_layout(self) -> None:
         self.consumer_view.pack_forget()
         self.showcase_view.pack_forget()
@@ -864,6 +962,8 @@ class BrailleApp(ctk.CTk):
         selected_language = self.language_var.get()
         self.consumer_language_menu.set(selected_language)
         self.language_menu.set(selected_language)
+        self._refresh_ngram_status()
+        self._update_showcase_correction_controls()
         self._update_button_states()
 
     def _toggle_mode(self) -> None:
@@ -1088,15 +1188,38 @@ class BrailleApp(ctk.CTk):
 
         image_path = self.image_path
         language = _LANGUAGE_CODES.get(self.language_var.get(), "hi")
-        flags = resolve_algorithm_flags(
-            self._mode,
-            bool(self.dipole_var.get()),
-            bool(self.lattice_var.get()),
-            bool(self.correction_var.get()),
-        )
+        if self._mode == _MODE_CONSUMER:
+            auto_fix = bool(self.consumer_auto_fix_var.get())
+            flags = resolve_algorithm_flags(
+                _MODE_CONSUMER,
+                use_dipole_pairing=True,
+                use_physical_lattice=True,
+                enable_correction=True,
+                consumer_auto_fix=auto_fix,
+            )
+            correction_mode = resolve_correction_mode(
+                _MODE_CONSUMER,
+                consumer_auto_fix=auto_fix,
+            )
+        else:
+            flags = resolve_algorithm_flags(
+                _MODE_SHOWCASE,
+                bool(self.dipole_var.get()),
+                bool(self.lattice_var.get()),
+                bool(self.correction_var.get()),
+            )
+            selected_mode_label = self.showcase_correction_mode_var.get()
+            showcase_mode = _CORRECTION_MODE_TO_CODE.get(
+                selected_mode_label, "safe"
+            )
+            correction_mode = resolve_correction_mode(
+                _MODE_SHOWCASE,
+                showcase_mode=showcase_mode,
+            )
         options: dict[str, object] = {
             **flags,
             "language": language,
+            "correction_mode": correction_mode,
         }
         self._show_warning("")
         self._set_status_for_modes("Reading page...", "Processing...")
