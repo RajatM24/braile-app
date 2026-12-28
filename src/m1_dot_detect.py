@@ -77,6 +77,15 @@ _PAIR_MIN_DIAMETERS = 0.5
 _PAIR_MAX_DIAMETERS = 1.5
 # ... and point in roughly the same direction on the page (the light axis).
 _PAIR_ANGLE_TOL_DEG = 35.0
+# Sparse bright candidates are usually specular glints rather than full-dome
+# highlights; below this highlight/shadow ratio, keep dark shadow centres.
+_SPARSE_HIGHLIGHT_RATIO = 0.35
+# Post-detection border margin in dot radii: clipped edge candidates are
+# unreliable, so discard centres closer than this to any image edge.
+_BORDER_RADIUS_FACTOR = 1.0
+# Adaptive threshold offsets (Gaussian C) for dark and bright polarity masks.
+_ADAPTIVE_C_DARK = 11.25
+_ADAPTIVE_C_BRIGHT = 10.0
 
 
 class _Candidate(NamedTuple):
@@ -198,7 +207,7 @@ def _polarity_masks(flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY_INV,
         block,
-        10,
+        _ADAPTIVE_C_DARK,
     )
     bright = cv2.adaptiveThreshold(
         flat,
@@ -206,7 +215,7 @@ def _polarity_masks(flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv2.THRESH_BINARY,
         block,
-        -10,
+        -_ADAPTIVE_C_BRIGHT,
     )
     kernel = np.ones((2, 2), dtype=np.uint8)
     return (
@@ -411,6 +420,11 @@ def _pair_highlights_and_shadows(
     when several pairs exist, when the highlight-to-shadow direction agrees
     with the page's dominant illumination axis.  Anything unpaired is kept
     unchanged so ordinary single-polarity dots still work.
+
+    When bright highlights are sparse relative to dark shadows (below
+    ``_SPARSE_HIGHLIGHT_RATIO``), they are treated as specular glints: keep
+    the shadow centres unchanged and suppress highlights near a shadow instead
+    of shifting centres to pair midpoints and inflating the radius.
     """
 
     combined = list(highlights) + list(shadows)
@@ -425,6 +439,17 @@ def _pair_highlights_and_shadows(
 
     minimum = _PAIR_MIN_DIAMETERS * reference_diameter
     maximum = _PAIR_MAX_DIAMETERS * reference_diameter
+
+    if len(highlights) / len(shadows) < _SPARSE_HIGHLIGHT_RATIO:
+        kept = list(shadows)
+        for highlight in highlights:
+            nearest_distance = min(
+                math.hypot(highlight.x - shadow.x, highlight.y - shadow.y)
+                for shadow in shadows
+            )
+            if nearest_distance > maximum:
+                kept.append(highlight)
+        return kept
 
     raw_pairs: list[tuple[float, int, int]] = []
     for highlight_index, highlight in enumerate(highlights):
@@ -568,7 +593,28 @@ def _baseline_candidates(
             chosen = fallback
 
     chosen = _deduplicate(chosen)
+    chosen = _filter_border_candidates(chosen, flat.shape)
     return chosen, _candidate_mask(flat.shape, chosen)
+
+
+def _filter_border_candidates(
+    candidates: list[_Candidate], shape: tuple[int, ...]
+) -> list[_Candidate]:
+    """Discard candidates whose centre lies within one radius of an edge."""
+
+    height, width = shape[:2]
+    kept: list[_Candidate] = []
+    for candidate in candidates:
+        margin = _BORDER_RADIUS_FACTOR * candidate.radius
+        if (
+            candidate.x < margin
+            or candidate.y < margin
+            or candidate.x > width - 1 - margin
+            or candidate.y > height - 1 - margin
+        ):
+            continue
+        kept.append(candidate)
+    return kept
 
 
 def _select_polarity(
@@ -605,10 +651,12 @@ def _select_polarity(
     if not bright_candidates and not dark_candidates:
         fallback = _hough_candidates(flat, gate)
         if fallback:
+            fallback = _filter_border_candidates(fallback, flat.shape)
             return fallback, _candidate_mask(flat.shape, fallback)
 
     merged = _pair_highlights_and_shadows(bright_candidates, dark_candidates)
     merged = _deduplicate(merged)
+    merged = _filter_border_candidates(merged, flat.shape)
     return merged, _candidate_mask(flat.shape, merged)
 
 

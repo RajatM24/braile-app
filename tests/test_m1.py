@@ -15,7 +15,12 @@ import numpy as np
 import pytest
 
 from src.contracts import DotDetectionResult
-from src.m1_dot_detect import detect_dots
+from src.m1_dot_detect import (
+    _Candidate,
+    _filter_border_candidates,
+    _pair_highlights_and_shadows,
+    detect_dots,
+)
 
 DOT_SPACING = 20.0
 DOT_RADIUS = 6.0
@@ -408,6 +413,65 @@ def test_highlight_and_shadow_pair_into_full_dome(tmp_path: Path) -> None:
     # The reported radius spans the whole dome, not one crescent.
     assert result.avg_radius == pytest.approx(offset + lobe_radius, abs=2.5)
     assert result.avg_radius > 1.4 * lobe_radius
+
+
+def test_sparse_highlights_keep_dark_shadows_without_midpoint_shift() -> None:
+    # 1 highlight / 4 shadows = 0.25 < 0.35: the bright glint near a shadow is
+    # suppressed and the dark shadow centres/radii are kept unchanged.
+    shadows = [
+        _Candidate(100.0 + 30.0 * index, 100.0, 5.0, 0.8)
+        for index in range(4)
+    ]
+    highlight = _Candidate(106.0, 100.0, 5.0, 0.9)
+
+    result = _pair_highlights_and_shadows([highlight], shadows)
+
+    assert result == shadows
+    assert all(candidate.x != 103.0 for candidate in result)
+
+
+def test_dense_highlights_pair_into_midpoint_dome() -> None:
+    # 1 highlight / 1 shadow = 1.0 >= 0.35: full-dome midpoint/radius pairing.
+    highlight = _Candidate(100.0, 100.0, 6.0, 0.9)
+    shadow = _Candidate(112.0, 100.0, 6.0, 0.8)
+
+    result = _pair_highlights_and_shadows([highlight], [shadow])
+
+    assert len(result) == 1
+    assert result[0].x == pytest.approx(106.0)
+    assert result[0].y == pytest.approx(100.0)
+    assert result[0].radius == pytest.approx(12.0)
+    assert result[0].quality == pytest.approx(0.9)
+
+
+def test_pairing_handles_missing_shadows() -> None:
+    highlights = [
+        _Candidate(40.0, 60.0, 5.0, 0.8),
+        _Candidate(80.0, 60.0, 5.0, 0.7),
+    ]
+
+    result = _pair_highlights_and_shadows(highlights, [])
+
+    assert result == highlights
+
+
+def test_border_filter_rejects_edge_candidates_and_keeps_interior() -> None:
+    shape = (120, 160)
+    radius = 5.0
+    interior = _Candidate(80.0, 60.0, radius, 0.9)
+    exact_margin = _Candidate(radius, 60.0, radius, 0.9)
+    candidates = [
+        interior,
+        exact_margin,
+        _Candidate(80.0, 4.9, radius, 0.9),              # top edge
+        _Candidate(80.0, 119.0 - 4.9, radius, 0.9),      # bottom edge
+        _Candidate(4.9, 60.0, radius, 0.9),              # left edge
+        _Candidate(159.0 - 4.9, 60.0, radius, 0.9),      # right edge
+    ]
+
+    kept = _filter_border_candidates(candidates, shape)
+
+    assert kept == [interior, exact_margin]
 
 
 @pytest.mark.parametrize("angle", [6.0, -4.5])
