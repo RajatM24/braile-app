@@ -21,7 +21,9 @@ A model is looked up *only* at ``data/ngram_<language>.json.gz`` for the exact
 language code requested.  The payload must declare ``schema_version == 1`` and
 ``language == <language>``; otherwise loading is rejected.  Loaded models are
 cached by ``(language, resolved_path)`` so no language can ever borrow another
-language's statistics.
+language's statistics.  An optional exact-language word lexicon at
+``data/lexicon_<language>.json.gz`` uses the same validation, isolation and
+path-keyed caching rules.
 """
 
 from __future__ import annotations
@@ -44,10 +46,13 @@ SAFE_MIN_MARGIN = MIN_MARGIN
 # Log-probability assigned to characters/transitions absent from a model.
 UNKNOWN_LOGPROB = math.log(1e-6)
 MODEL_SCHEMA_VERSION = 1
+LEXICON_SCHEMA_VERSION = 1
 DEFAULT_MODEL_DIR = Path(__file__).resolve().parent / "data"
 
 # Cache keyed strictly by (language, resolved model path).
 _MODEL_CACHE: dict[tuple[str, Path], "NgramModel"] = {}
+# Word frequencies keyed strictly by (language, resolved lexicon path).
+_LEXICON_CACHE: dict[tuple[str, Path], dict[str, int]] = {}
 
 
 class NgramModel:
@@ -79,15 +84,21 @@ __all__ = [
     "MIN_MARGIN",
     "SAFE_MIN_MARGIN",
     "MODEL_SCHEMA_VERSION",
+    "LEXICON_SCHEMA_VERSION",
     "NgramModel",
     "validate_correction_mode",
     "normalise_language",
     "normalize_language",
     "ngram_model_path",
     "model_path_for",
+    "lexicon_path",
     "load_ngram_model",
     "get_ngram_model",
     "has_ngram_model",
+    "load_lexicon",
+    "get_lexicon",
+    "has_lexicon",
+    "clear_lexicon_cache",
     "clear_model_cache",
     "hamming_neighbours",
     "hamming_neighbors",
@@ -151,10 +162,25 @@ def ngram_model_path(language: str, model_dir: Path | None = None) -> Path:
 model_path_for = ngram_model_path
 
 
+def lexicon_path(language: str, model_dir: Path | None = None) -> Path:
+    """Return the only path a word lexicon for *language* may be loaded from."""
+
+    code = normalise_language(language)
+    directory = DEFAULT_MODEL_DIR if model_dir is None else Path(model_dir)
+    return directory / f"lexicon_{code}.json.gz"
+
+
+def clear_lexicon_cache() -> None:
+    """Clear the loaded-lexicon cache (useful for tests and tooling)."""
+
+    _LEXICON_CACHE.clear()
+
+
 def clear_model_cache() -> None:
-    """Clear the loaded-model cache (useful for tests and tooling)."""
+    """Clear the loaded model and lexicon caches (useful for tests/tooling)."""
 
     _MODEL_CACHE.clear()
+    _LEXICON_CACHE.clear()
 
 
 def _table_from_payload(
@@ -308,6 +334,123 @@ def has_ngram_model(language: str, model_dir: Path | None = None) -> bool:
         return False
 
 
+def _load_lexicon_uncached(language: str, path: Path) -> dict[str, int]:
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Lexicon for language {language!r} not found: {path}"
+        )
+
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (
+        OSError,
+        EOFError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        gzip.BadGzipFile,
+    ) as exc:
+        raise ValueError(
+            f"Corrupted lexicon for language {language!r} at {path}: {exc}"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"Invalid lexicon for language {language!r} at {path}: "
+            "top-level JSON value must be an object."
+        )
+
+    schema_version = payload.get("schema_version")
+    if (
+        not isinstance(schema_version, int)
+        or isinstance(schema_version, bool)
+        or schema_version != LEXICON_SCHEMA_VERSION
+    ):
+        raise ValueError(
+            f"Unsupported lexicon schema_version "
+            f"{schema_version!r} for language {language!r} at {path}; "
+            f"expected {LEXICON_SCHEMA_VERSION}."
+        )
+
+    payload_language = payload.get("language")
+    if payload_language != language:
+        raise ValueError(
+            f"Lexicon language mismatch at {path}: "
+            f"expected {language!r}, found {payload_language!r}."
+        )
+
+    raw_words = payload.get("words")
+    if not isinstance(raw_words, dict):
+        raise ValueError(
+            f"Invalid lexicon for language {language!r} at {path}: "
+            "missing or malformed 'words' table."
+        )
+    words: dict[str, int] = {}
+    for word, count in raw_words.items():
+        if not isinstance(word, str) or not word:
+            raise ValueError(
+                f"Invalid lexicon for language {language!r} at {path}: "
+                "word keys must be non-empty strings."
+            )
+        if (
+            not isinstance(count, int)
+            or isinstance(count, bool)
+            or count < 1
+        ):
+            raise ValueError(
+                f"Invalid lexicon for language {language!r} at {path}: "
+                f"frequency for {word!r} must be a positive integer."
+            )
+        words[word] = count
+    return words
+
+
+def load_lexicon(
+    language: str,
+    model_dir: Path | None = None,
+) -> dict[str, int]:
+    """Load and validate the exact-language word-frequency lexicon.
+
+    Raises:
+        FileNotFoundError: If ``lexicon_<language>.json.gz`` is absent.
+        ValueError: If the file is corrupted, has an unsupported schema, or
+            declares a different language.
+    """
+
+    code = normalise_language(language)
+    path = lexicon_path(code, model_dir)
+    resolved = path.resolve()
+    key = (code, resolved)
+    cached = _LEXICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    words = _load_lexicon_uncached(code, path)
+    _LEXICON_CACHE[key] = words
+    return words
+
+
+def get_lexicon(
+    language: str,
+    model_dir: Path | None = None,
+) -> dict[str, int] | None:
+    """Return the exact-language word lexicon, or ``None`` if unavailable."""
+
+    try:
+        return load_lexicon(language, model_dir)
+    except (OSError, ValueError):
+        return None
+
+
+def has_lexicon(language: str, model_dir: Path | None = None) -> bool:
+    """Return whether a valid word lexicon is installed for *language*."""
+
+    try:
+        return get_lexicon(language, model_dir) is not None
+    except (OSError, ValueError):
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Hamming helpers and N-gram scoring
 # ---------------------------------------------------------------------------
@@ -407,6 +550,7 @@ def correct_unknown_cell(
     rules_candidate: str | None = None,
     left_context: str = "",
     right_context: str = "",
+    right_contexts: dict[str, str] | None = None,
     min_margin: float = MIN_MARGIN,
 ) -> str | None:
     """Choose a Hamming-1 repair for an unknown cell under *mode*.
@@ -452,7 +596,11 @@ def correct_unknown_cell(
                     model,
                     text,
                     left_context=left_context,
-                    right_context=right_context,
+                    right_context=(
+                        right_contexts.get(candidate, right_context)
+                        if right_contexts is not None
+                        else right_context
+                    ),
                 ),
                 candidate,
             )

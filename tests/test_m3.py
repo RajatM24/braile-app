@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from src.contracts import GridResult, TranslationResult
-from src.m3_hindi_mapper import bits_to_hindi
+from src.m3_hindi_mapper import _LineDecoder, bits_to_hindi
 
 _IMAGE = np.zeros((8, 8, 3), dtype=np.uint8)
 _SPACE = "000000"
@@ -584,6 +584,7 @@ def translate_lang(
     language: str = "hi",
     enable_correction: bool = True,
     custom_table: dict[str, str] | None = None,
+    correction_mode: str = "safe",
 ) -> TranslationResult:
     """Run the decoder with an explicit language or custom table."""
 
@@ -592,6 +593,7 @@ def translate_lang(
         enable_correction=enable_correction,
         language=language,
         custom_table=custom_table,
+        correction_mode=correction_mode,
     )
 
 
@@ -852,6 +854,155 @@ def test_dense_five_dot_run_without_full_cell_is_not_stripped() -> None:
     result = translate_lang(cells, language="mr")
     assert result.hindi_text == "क्षक्षक्ष"
     assert result.unknown_cells == []
+
+
+# -- Marathi deterministic punctuation context and 1-bit token repair -------
+
+_MR_NAHAHMI = "101110 110010 110010 101100 001010".split()
+_MR_BAMLAVE = "110000 101100 111000 001110 111001 100010".split()
+_MR_AARE = "001110 111010 100010".split()
+_MR_BOLAGYAN = "110000 101010 111000 100011 101110".split()
+_MR_LARANYAPEKSHA = (
+    "111000 111010 000100 001111 101111 001110 111100 100010 111110 001110"
+).split()
+_MR_DUKHACHI = "100110 110011 000100 000101 001110 100100 001010".split()
+_MR_DIAIT = "100110 010100 001100 011110".split()
+_MR_MAHANI = "000100 101100 110010 001111 010100".split()
+_MR_KON = "101000 101010 101110".split()
+
+
+@pytest.mark.parametrize(
+    ("cells", "expected"),
+    [
+        (["001111", "100000", "010010"], "1।"),
+        (["001111", "110000", "010010"], "2।"),
+        (["001111", "110000", "010001"], "2।"),
+        (
+            "011100 101001 111001 010100 100100 001110 111010 010010".split(),
+            "सुविचार:",
+        ),
+        (
+            "110000 101100 111000 001110 111001 100010 010001".split(),
+            "बमलावे।",
+        ),
+    ],
+)
+def test_marathi_context_rules_resolve_danda_and_heading_colon(
+    cells: list[str], expected: str
+) -> None:
+    result = translate_lang(cells, language="mr")
+    assert result.hindi_text == expected
+    assert result.unknown_cells == []
+
+
+@pytest.mark.parametrize(
+    ("cells", "expected"),
+    [
+        ("110000 010010 111000".split(), "बञल"),
+        ("010001 101000".split(), "ऎक"),
+    ],
+)
+def test_marathi_context_rules_keep_midword_nya_and_short_e(
+    cells: list[str], expected: str
+) -> None:
+    result = translate_lang(cells, language="mr")
+    assert result.hindi_text == expected
+
+
+def test_marathi_context_rules_also_run_when_correction_is_off() -> None:
+    result = translate_lang(
+        ["001111", "110000", "010001"],
+        language="mr",
+        enable_correction=False,
+    )
+    assert result.hindi_text == "2।"
+
+
+@pytest.mark.parametrize(
+    ("cells", "expected"),
+    [
+        (_MR_NAHAHMI, "नेहमी"),
+        (_MR_AARE, "आहे"),
+        (_MR_BOLAGYAN, "बोलून"),
+        (_MR_LARANYAPEKSHA, "करण्यापेक्षा"),
+        (_MR_DIAIT, "दिसत"),
+    ],
+)
+def test_marathi_valid_token_1bit_repair(
+    cells: list[str], expected: str
+) -> None:
+    result = translate_lang(cells, language="mr")
+    assert result.hindi_text == expected
+    assert result.unknown_cells == []
+
+
+def test_marathi_valid_token_1bit_repair_requires_correction_on() -> None:
+    result = translate_lang(
+        _MR_NAHAHMI,
+        language="mr",
+        enable_correction=False,
+    )
+    assert result.hindi_text == "नहहमी"
+
+
+def test_marathi_valid_token_1bit_repair_is_safe_mode_only() -> None:
+    result = translate_lang(
+        _MR_NAHAHMI,
+        language="mr",
+        correction_mode="rules",
+    )
+    assert result.hindi_text == "नहहमी"
+    assert result.unknown_cells == []
+
+
+def test_marathi_valid_token_repair_preserves_trailing_danda() -> None:
+    result = translate_lang([*_MR_AARE, "010011"], language="mr")
+    assert result.hindi_text == "आहे।"
+    assert result.unknown_cells == []
+
+
+@pytest.mark.parametrize(
+    ("cells", "expected"),
+    [
+        (_MR_BAMLAVE, "बमलावे"),
+        (_MR_DUKHACHI, "दूख्आची"),
+        (_MR_KON, "कोन"),
+    ],
+)
+def test_marathi_1bit_repair_does_not_blindly_change_tokens(
+    cells: list[str], expected: str
+) -> None:
+    result = translate_lang(cells, language="mr")
+    assert result.hindi_text == expected
+
+
+def test_marathi_uncertain_token_is_flagged_not_changed() -> None:
+    result = translate_lang(_MR_MAHANI, language="mr")
+    assert result.hindi_text == "म्हणि"
+    assert result.unknown_cells == _MR_MAHANI
+
+
+def test_right_context_preview_uses_post_candidate_state() -> None:
+    decoder = _LineDecoder(
+        [],
+        True,
+        language="mr",
+        correction_mode="safe",
+    )
+    # अएलर: replacing अ (100000) with क (101000) makes the following
+    # ए cell preview as the dependent matra े rather than independent ए.
+    items = ["100000", "100010", "111000", "111010"]
+    assert decoder._right_context(items, 1) == "एल"
+    assert decoder._right_context(
+        items,
+        1,
+        candidate_cell="101000",
+    ) == "ेल"
+    repaired = translate_lang(
+        ["101000", *items[1:]],
+        language="mr",
+    )
+    assert repaired.hindi_text == "केलर"
 
 
 # -- Custom tables ----------------------------------------------------------

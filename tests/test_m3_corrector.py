@@ -141,6 +141,42 @@ def test_schema_version_mismatch_is_rejected(tmp_path: Path) -> None:
     assert corrector.has_ngram_model("hi", tmp_path) is False
 
 
+def test_lexicon_loader_is_frequency_backed_and_language_isolated(
+    tmp_path: Path,
+) -> None:
+    assert corrector.has_lexicon("mr", tmp_path) is False
+    valid = tmp_path / "lexicon_mr.json.gz"
+    with gzip.open(valid, "wt", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "schema_version": 1,
+                "language": "mr",
+                "words": {"आहे": 5},
+            },
+            handle,
+            ensure_ascii=False,
+        )
+    assert corrector.has_lexicon("mr", tmp_path) is True
+    assert corrector.get_lexicon("mr", tmp_path) == {"आहे": 5}
+
+    wrong = tmp_path / "mismatch"
+    wrong.mkdir()
+    mismatch = wrong / "lexicon_mr.json.gz"
+    with gzip.open(mismatch, "wt", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "schema_version": 1,
+                "language": "hi",
+                "words": {"क": 1},
+            },
+            handle,
+            ensure_ascii=False,
+        )
+    with pytest.raises(ValueError, match="language mismatch"):
+        corrector.load_lexicon("mr", wrong)
+    assert corrector.has_lexicon("mr", wrong) is False
+
+
 # ---------------------------------------------------------------------------
 # Level 1A ("safe")
 # ---------------------------------------------------------------------------

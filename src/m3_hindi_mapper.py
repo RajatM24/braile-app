@@ -81,19 +81,27 @@ grammatical.  Ambiguous repairs are never guessed: the original cell stays in
 
 ``correction_mode`` selects ``"rules"`` (historical deterministic repair) or
 ``"safe"`` (Level 1A, default: N-gram context tie-breaking for unknown cells
-only).  N-gram tables are looked up strictly per active language through
+only).  In Safe mode, Marathi additionally uses an optional exact-language
+word-frequency lexicon for bounded single-cell, single-bit valid-token repair
+when the replacement is unambiguous and supported by the fresh post-candidate
+decode (and by the Marathi N-gram model when installed).  N-gram tables and
+lexicons are looked up strictly per active language through
 :mod:`src.m3_corrector`.
 """
 
+import math
 from pathlib import Path
 
 from src.contracts import GridResult, TranslationResult
 from src.m3_corrector import (
     DEFAULT_CORRECTION_MODE,
+    MIN_MARGIN,
     NgramModel,
     correct_unknown_cell,
+    get_lexicon,
     get_ngram_model,
     hamming_neighbours,
+    score_sequence,
     validate_correction_mode,
 )
 
@@ -510,6 +518,20 @@ def _strip_erasure_runs(items: list[object]) -> list[object]:
     ]
 
 
+def _is_devanagari_word(text: str) -> bool:
+    """True when *text* is a plain Devanagari word (no danda or digits)."""
+
+    if not text:
+        return False
+    for character in text:
+        codepoint = ord(character)
+        if not 0x0900 <= codepoint <= 0x097F:
+            return False
+        if codepoint in (0x0964, 0x0965) or 0x0966 <= codepoint <= 0x096F:
+            return False
+    return True
+
+
 def _hamming_neighbours(cell: str) -> list[str]:
     """Return all 6-bit patterns exactly one bit away from ``cell``."""
 
@@ -652,6 +674,8 @@ class _LineDecoder:
         "_language",
         "_correction_mode",
         "_model",
+        "_lexicon",
+        "_line_index",
         "_valid_cells",
         "_independent_vowels",
         "_matras",
@@ -669,6 +693,8 @@ class _LineDecoder:
         language: str = "hi",
         correction_mode: str = DEFAULT_CORRECTION_MODE,
         model: NgramModel | None = None,
+        lexicon: dict[str, int] | None = None,
+        line_index: int = 0,
     ) -> None:
         self._out: list[str] = []
         self._unknown = unknown
@@ -681,6 +707,8 @@ class _LineDecoder:
             if (model is not None and getattr(model, "language", None) == language)
             else None
         )
+        self._lexicon = lexicon
+        self._line_index = line_index
         self._valid_cells = _ALL_VALID_CELLS
         if language == "mr":
             self._independent_vowels = MARATHI_INDEPENDENT_VOWELS
@@ -740,15 +768,114 @@ class _LineDecoder:
             )
         return ""
 
+    def _apply_cell_to_preview(
+        self,
+        preview: "_LineDecoder",
+        cell: str,
+        following: str | None,
+    ) -> int:
+        """Apply one candidate cell's state transition to *preview*.
+
+        Returns the number of cells consumed (2 for a two-cell prefix such as
+        a nukta letter, otherwise 1).  Output is discarded; only the decoder
+        state is needed before previewing right context.
+        """
+
+        if not _is_cell(cell):
+            return 1
+        if preview.numeric:
+            if cell == SPACE:
+                preview._finish_word()
+                return 1
+            if cell in DIGITS:
+                preview._write(DIGITS[cell])
+                return 1
+            if cell == DECIMAL_POINT:
+                preview._write(".")
+                return 1
+            if cell == LETTER_SIGN:
+                preview.numeric = False
+                return 1
+            preview.numeric = False
+
+        if cell == SPACE:
+            preview._finish_word()
+            return 1
+        if cell == HALANT:
+            preview.pending_virama = True
+            preview.after_consonant = False
+            preview.word_start = False
+            return 1
+        if cell == NUMBER_SIGN:
+            if preview.word_start and following in DIGITS:
+                preview.numeric = True
+                preview.after_consonant = False
+                return 1
+        if cell == POINTING or cell == VISARGA:
+            if following is not None:
+                vowel = PREFIX_VOWELS.get((cell, following))
+                if vowel is not None:
+                    independent, matra = vowel
+                    preview._write_coda(
+                        matra if preview.after_consonant else independent
+                    )
+                    return 2
+                consonant = PREFIX_CONSONANTS.get((cell, following))
+                if consonant is not None:
+                    preview._write_consonant(consonant)
+                    return 2
+            if cell == VISARGA:
+                preview._write_coda("ः")
+                return 1
+            return 1
+        if cell in (ANUSVARA, CHANDRABINDU):
+            preview._write_coda("ं" if cell == ANUSVARA else "ँ")
+            return 1
+        if cell == DANDA:
+            preview._write_punctuation("।")
+            return 2 if following == DANDA else 1
+        if cell in PUNCTUATION:
+            preview._write_punctuation(PUNCTUATION[cell])
+            return 1
+        consonant = CONSONANTS.get(cell)
+        if consonant is not None:
+            preview._write_consonant(consonant)
+            return 1
+        if cell == VOWEL_A:
+            if preview.after_consonant:
+                preview.after_consonant = False
+                preview.word_start = False
+            else:
+                preview._write("अ")
+            return 1
+        matra = preview._matras.get(cell)
+        if matra is not None:
+            if preview.after_consonant:
+                preview._write_coda(matra)
+            else:
+                preview._write_coda(preview._independent_vowels[cell])
+            return 1
+        return 1
+
     def _right_context(
         self,
         items: list[object],
         start_index: int,
         max_chars: int = 2,
+        *,
+        candidate_cell: str | None = None,
     ) -> str:
-        """Decode a short lookahead for N-gram right context."""
+        """Decode a short lookahead for N-gram right context.
 
-        if start_index >= len(items):
+        When *candidate_cell* is supplied it is assumed to replace the cell
+        immediately before *start_index*, so the preview starts from the
+        post-candidate state (for example, a repaired ``क`` makes the next
+        ``ए`` cell preview as the dependent matra ``े`` rather than ``ए``).
+        """
+
+        if start_index > len(items):
+            start_index = len(items)
+        if start_index >= len(items) and candidate_cell is None:
             return ""
         preview = _LineDecoder(
             [],
@@ -760,8 +887,24 @@ class _LineDecoder:
         preview.pending_virama = self.pending_virama
         preview.numeric = self.numeric
         preview.word_start = self.word_start
+        remaining_start = start_index
+        if candidate_cell is not None:
+            following: str | None = None
+            if start_index < len(items):
+                raw = items[start_index]
+                if isinstance(raw, str) and _is_cell(raw):
+                    following = raw
+            consumed = self._apply_cell_to_preview(
+                preview, candidate_cell, following
+            )
+            preview._out.clear()
+            remaining_start = start_index + (consumed - 1)
+        if remaining_start >= len(items):
+            return ""
         try:
-            return preview.decode(items[start_index : start_index + 8])[:max_chars]
+            return preview.decode(
+                items[remaining_start : remaining_start + 8]
+            )[:max_chars]
         except Exception:  # pragma: no cover - defensive context preview
             return ""
 
@@ -817,6 +960,14 @@ class _LineDecoder:
         candidate_texts, rules_candidate = self._correction_candidates(
             cell, following
         )
+        right_contexts = {
+            candidate_cell: self._right_context(
+                items,
+                index + 1,
+                candidate_cell=candidate_cell,
+            )
+            for candidate_cell in candidate_texts
+        }
         candidate = correct_unknown_cell(
             cell,
             language=self._language,
@@ -827,11 +978,184 @@ class _LineDecoder:
             rules_candidate=rules_candidate,
             left_context="".join(self._out)[-2:],
             right_context=self._right_context(items, index + 1),
+            right_contexts=right_contexts,
         )
         if candidate is None or candidate == cell:
             return False
         items[index] = candidate
         return True
+
+    # -- Marathi valid-token 1-bit repair ---------------------------------
+    def _token_cells_are_word_like(self, token: list[object]) -> bool:
+        """Whether *token* is a pure Devanagari word (no numeric/punctuation)."""
+
+        if not token:
+            return False
+        for raw in token:
+            if not isinstance(raw, str) or not _is_cell(raw):
+                return False
+            if raw not in self._valid_cells:
+                return False
+            if raw in (SPACE, DANDA, "010010", "010001"):
+                return False
+            if raw in PUNCTUATION:
+                return False
+        if (
+            token[0] == NUMBER_SIGN
+            and len(token) > 1
+            and isinstance(token[1], str)
+            and token[1] in DIGITS
+        ):
+            return False
+        return True
+
+    def _decode_clean_token(
+        self, cells: list[object]
+    ) -> tuple[str, "_LineDecoder", list[str]]:
+        """Decode a token with correction disabled and return state + unknown."""
+
+        unknown: list[str] = []
+        decoder = _LineDecoder(
+            unknown,
+            enable_correction=False,
+            language=self._language,
+            correction_mode="rules",
+            line_index=1,
+        )
+        return decoder.decode(cells), decoder, unknown
+
+    def _flag_uncertain_token(self, token: list[object]) -> None:
+        """Report every cell of an uncertain token in ``unknown_cells``."""
+
+        self._unknown.extend(str(cell) for cell in token)
+
+    def _repair_marathi_token(
+        self,
+        items: list[object],
+        start: int,
+        end: int,
+    ) -> None:
+        """Apply bounded 1-bit Marathi token repair when confident."""
+
+        if self._lexicon is None:
+            return
+        token = list(items[start:end])
+        if not self._token_cells_are_word_like(token):
+            return
+
+        original_text, original_state, original_unknown = self._decode_clean_token(
+            token
+        )
+        if (
+            original_unknown
+            or original_state.pending_virama
+            or original_state.numeric
+            or not _is_devanagari_word(original_text)
+        ):
+            # Illegal cells are handled by the normal unknown-cell repair
+            # path; valid-token repair only considers cleanly decoded words.
+            return
+        if original_text in self._lexicon:
+            return
+
+        original_ngram = (
+            score_sequence(self._model, original_text)
+            if self._model is not None
+            else None
+        )
+        candidates: dict[str, tuple[tuple[object, ...], int]] = {}
+        saw_plausible_candidate = False
+        for position, cell in enumerate(token):
+            if not isinstance(cell, str):
+                continue
+            for neighbour in hamming_neighbours(cell):
+                if neighbour not in self._valid_cells:
+                    continue
+                trial = list(token)
+                trial[position] = neighbour
+                text, state, unknown = self._decode_clean_token(trial)
+                if text == original_text or not _is_devanagari_word(text):
+                    continue
+                frequency = self._lexicon.get(text)
+                if frequency is None:
+                    continue
+                if unknown:
+                    continue
+                if state.pending_virama or state.numeric:
+                    # A lexicon word whose cells end in an incomplete state
+                    # (for example a dangling halant) is uncertain, not a
+                    # valid replacement.
+                    saw_plausible_candidate = True
+                    continue
+                prefix_text, _, _ = self._decode_clean_token(trial[:-1])
+                if (
+                    len(text) <= len(prefix_text)
+                    or (
+                        len(text) < len(original_text)
+                        and original_text.startswith(text)
+                    )
+                ):
+                    # Reject silent-tail or truncating candidates such as a
+                    # swallowed final vowel or deletion of a trailing matra.
+                    continue
+                if (
+                    original_ngram is not None
+                    and self._model is not None
+                    and score_sequence(self._model, text) < original_ngram
+                ):
+                    # Never replace a token with a form the active-language
+                    # N-gram model considers less likely than the original.
+                    continue
+                saw_plausible_candidate = True
+                candidates.setdefault(text, (tuple(trial), frequency))
+
+        if not candidates:
+            if saw_plausible_candidate:
+                self._flag_uncertain_token(token)
+            return
+
+        if len(candidates) == 1:
+            chosen_cells = next(iter(candidates.values()))[0]
+        else:
+            def candidate_score(item: tuple[str, tuple[tuple[object, ...], int]]) -> float:
+                text, (_cells, frequency) = item
+                value = math.log(frequency)
+                if self._model is not None:
+                    value += score_sequence(self._model, text)
+                return value
+
+            ranked = sorted(
+                candidates.items(),
+                key=lambda item: (-candidate_score(item), item[0]),
+            )
+            top_score = candidate_score(ranked[0])
+            runner_up_score = candidate_score(ranked[1])
+            if top_score - runner_up_score <= MIN_MARGIN:
+                self._flag_uncertain_token(token)
+                return
+            chosen_cells = ranked[0][1][0]
+
+        for offset, cell in enumerate(chosen_cells):
+            items[start + offset] = cell
+
+    def _repair_marathi_tokens(self, items: list[object]) -> list[object]:
+        """Run bounded token repair on word runs between separators."""
+
+        repaired = list(items)
+        separators = {
+            SPACE,
+            DANDA,
+            *PUNCTUATION,
+        }
+        start = 0
+        for position in range(len(repaired) + 1):
+            at_end = position == len(repaired)
+            item = None if at_end else repaired[position]
+            if at_end or (isinstance(item, str) and item in separators):
+                if position > start:
+                    self._repair_marathi_token(repaired, start, position)
+                start = position + 1
+        return repaired
 
     # -- output helpers ---------------------------------------------------
     def _write(self, text: str) -> None:
@@ -871,10 +1195,43 @@ class _LineDecoder:
         self.numeric = False
         self.word_start = True
 
+    def _is_token_end(self, items: list[object], index: int) -> bool:
+        """Whether cell *index* ends a token or line."""
+
+        next_index = index + 1
+        if next_index >= len(items):
+            return True
+        following = items[next_index]
+        if not isinstance(following, str) or not _is_cell(following):
+            return True
+        return (
+            following == SPACE
+            or following == DANDA
+            or following in PUNCTUATION
+        )
+
+    def _is_single_token_heading_line(
+        self, items: list[object], index: int
+    ) -> bool:
+        """Whether this is the final cell of a one-token first-line heading."""
+
+        if self._line_index != 0 or index != len(items) - 1:
+            return False
+        return not any(
+            isinstance(item, str) and item == SPACE for item in items
+        )
+
     # -- main loop --------------------------------------------------------
     def decode(self, cells: object) -> str:
         """Decode one line of cells and return the Devanagari string."""
         items = _strip_erasure_runs(_as_cell_list(cells))
+        if (
+            self._language == "mr"
+            and self._enable_correction
+            and self._correction_mode == "safe"
+            and self._lexicon
+        ):
+            items = self._repair_marathi_tokens(items)
 
         count = len(items)
         index = 0
@@ -896,6 +1253,27 @@ class _LineDecoder:
             # Malformed cells are reported and skipped, never fatal.
             if not _is_cell(cell):
                 self._unknown.append(cell)
+                index += 1
+                continue
+
+            # ---- 0. Marathi contextual danda / heading colon -----------
+            # Resolve ञ (010010) / ऎ (010001) before numeric/vowel branches
+            # so numeric digit neighbours can never win at token end.
+            if (
+                self._language == "mr"
+                and cell in ("010010", "010001")
+                and self._is_token_end(items, index)
+            ):
+                was_numeric = self.numeric
+                if (
+                    cell == "010010"
+                    and not was_numeric
+                    and self._is_single_token_heading_line(items, index)
+                ):
+                    self._write_punctuation(":")
+                else:
+                    self._write_punctuation("।")
+                self.numeric = False
                 index += 1
                 continue
 
@@ -1368,11 +1746,17 @@ def bits_to_hindi(
         # another language's table.
         model = get_ngram_model(code, model_dir)
 
+    lexicon: dict[str, int] | None = None
+    if enable_correction and table is None and code == "mr" and mode == "safe":
+        # Exact-language token lexicon only; absence simply disables the
+        # Safe-mode bounded valid-token repair path.
+        lexicon = get_lexicon(code, model_dir)
+
     unknown: list[str] = []
     lines = getattr(grid, "lines", None) or []
 
     decoded_lines: list[str] = []
-    for line in lines:
+    for line_index, line in enumerate(lines):
         # Each line gets a fresh decoder while sharing the unknown-cell log.
         decoder: _LineDecoder | _AlphabeticLineDecoder | _TableLineDecoder
         if table is not None:
@@ -1384,6 +1768,8 @@ def bits_to_hindi(
                 language=code,
                 correction_mode=mode,
                 model=model,
+                lexicon=lexicon,
+                line_index=line_index,
             )
         elif code == "en":
             decoder = _AlphabeticLineDecoder(
