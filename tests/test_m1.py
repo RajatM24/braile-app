@@ -418,7 +418,7 @@ def test_highlight_and_shadow_pair_into_full_dome(tmp_path: Path) -> None:
 
 
 def test_sparse_highlights_keep_dark_shadows_without_midpoint_shift() -> None:
-    # 1 highlight / 4 shadows = 0.25 < 0.35: the bright glint near a shadow is
+    # 1 highlight / 4 shadows = 0.25 < 0.85: the bright glint near a shadow is
     # suppressed and the dark shadow centres/radii are kept unchanged.
     shadows = [
         _Candidate(100.0 + 30.0 * index, 100.0, 5.0, 0.8)
@@ -432,8 +432,31 @@ def test_sparse_highlights_keep_dark_shadows_without_midpoint_shift() -> None:
     assert all(candidate.x != 103.0 for candidate in result)
 
 
+@pytest.mark.parametrize(
+    ("highlight_count", "shadow_count"),
+    [(2, 4), (3, 4), (4, 5)],
+)
+def test_partial_highlights_use_keep_dark_boundary(
+    highlight_count: int, shadow_count: int
+) -> None:
+    # hl/sh = 0.50, 0.75 and 0.80: incomplete highlights must keep dark
+    # centres instead of midpoint-shifting to glint/shadow pairs.
+    shadows = [
+        _Candidate(100.0 + 30.0 * index, 100.0, 5.0, 0.8)
+        for index in range(shadow_count)
+    ]
+    highlights = [
+        _Candidate(106.0 + 30.0 * index, 100.0, 5.0, 0.9)
+        for index in range(highlight_count)
+    ]
+
+    result = _pair_highlights_and_shadows(highlights, shadows)
+
+    assert result == shadows
+
+
 def test_dense_highlights_pair_into_midpoint_dome() -> None:
-    # 1 highlight / 1 shadow = 1.0 >= 0.35: full-dome midpoint/radius pairing.
+    # 1 highlight / 1 shadow = 1.0 >= 0.85: full-dome midpoint/radius pairing.
     highlight = _Candidate(100.0, 100.0, 6.0, 0.9)
     shadow = _Candidate(112.0, 100.0, 6.0, 0.8)
 
@@ -444,6 +467,68 @@ def test_dense_highlights_pair_into_midpoint_dome() -> None:
     assert result[0].y == pytest.approx(100.0)
     assert result[0].radius == pytest.approx(12.0)
     assert result[0].quality == pytest.approx(0.9)
+
+
+def test_near_symmetric_highlights_still_use_midpoint_pairing() -> None:
+    # 19 / 20 = 0.95 hl/sh and 19 / 20 shadow coverage: symmetric full-dome
+    # images stay on midpoint pairing.
+    paired_count = 19
+    highlights = [
+        _Candidate(100.0 + 50.0 * index, 100.0, 6.0, 0.9)
+        for index in range(paired_count)
+    ]
+    shadows = [
+        _Candidate(112.0 + 50.0 * index, 100.0, 6.0, 0.8)
+        for index in range(paired_count)
+    ]
+    unmatched_shadow = _Candidate(500.0, 1000.0, 6.0, 0.7)
+
+    result = _pair_highlights_and_shadows(
+        highlights, shadows + [unmatched_shadow]
+    )
+
+    assert len(result) == paired_count + 1
+    for index, candidate in enumerate(result[:paired_count]):
+        assert candidate.x == pytest.approx(106.0 + 50.0 * index)
+        assert candidate.y == pytest.approx(100.0)
+        assert candidate.radius == pytest.approx(12.0)
+    assert result[-1] == unmatched_shadow
+
+
+def test_low_shadow_coverage_uses_keep_dark_even_with_full_ratio() -> None:
+    # 4 highlights / 4 shadows gives hl/sh = 1.0, but only 2 of 4 shadows pair
+    # (coverage 0.50 < 0.85), so this is not a symmetric full-dome image.
+    shadows = [
+        _Candidate(100.0 + 60.0 * index, 100.0, 5.0, 0.8)
+        for index in range(4)
+    ]
+    near_highlights = [
+        _Candidate(106.0, 100.0, 5.0, 0.9),
+        _Candidate(166.0, 100.0, 5.0, 0.9),
+    ]
+    far_highlights = [
+        _Candidate(100.0, 500.0, 5.0, 0.9),
+        _Candidate(200.0, 500.0, 5.0, 0.9),
+    ]
+
+    result = _pair_highlights_and_shadows(
+        near_highlights + far_highlights, shadows
+    )
+
+    assert result == shadows + far_highlights
+
+
+def test_midpoint_pair_radius_is_capped_to_reasonable_dome_bound() -> None:
+    # Distance 15 px is the maximum pairing distance for median radius 5 px;
+    # the uncapped radius would be 0.5*15 + 5 = 12.5 px.
+    highlight = _Candidate(0.0, 0.0, 5.0, 0.9)
+    shadow = _Candidate(15.0, 0.0, 5.0, 0.8)
+
+    result = _pair_highlights_and_shadows([highlight], [shadow])
+
+    assert len(result) == 1
+    assert result[0].x == pytest.approx(7.5)
+    assert result[0].radius == pytest.approx(2.25 * 5.0)
 
 
 def test_pairing_handles_missing_shadows() -> None:
@@ -526,14 +611,29 @@ def test_pairing_shortest_distance_wins_on_overlapping_points() -> None:
     highlight1 = _Candidate(6.0, 0.0, 5.0, 0.8)
     shadow0 = _Candidate(12.0, 0.0, 5.0, 0.7)
     shadow1 = _Candidate(21.0, 0.0, 5.0, 0.6)
+    # Add six clean pairs so that 7 / 8 shadows pair up (coverage 0.875) and
+    # midpoint pairing is enabled while the original overlap is exercised.
+    extra_highlights = [
+        _Candidate(100.0 + 40.0 * index, 100.0, 5.0, 0.8)
+        for index in range(6)
+    ]
+    extra_shadows = [
+        _Candidate(110.0 + 40.0 * index, 100.0, 5.0, 0.8)
+        for index in range(6)
+    ]
 
     result = _pair_highlights_and_shadows(
-        [highlight0, highlight1], [shadow0, shadow1]
+        [highlight0, highlight1] + extra_highlights,
+        [shadow0, shadow1] + extra_shadows,
     )
 
     # H1-S0 (distance 6) is greedily chosen before the longer H0-S0 (12).
     paired = _Candidate(9.0, 0.0, 8.0, 0.8)
-    assert result == [paired, highlight0, shadow1]
+    extra_paired = [
+        _Candidate(105.0 + 40.0 * index, 100.0, 10.0, 0.8)
+        for index in range(6)
+    ]
+    assert result == [paired] + extra_paired + [highlight0, shadow1]
 
 
 def test_pairing_breaks_equal_distance_ties_by_index_and_cell_boundary() -> None:

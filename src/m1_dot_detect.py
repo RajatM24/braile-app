@@ -77,9 +77,14 @@ _PAIR_MIN_DIAMETERS = 0.5
 _PAIR_MAX_DIAMETERS = 1.5
 # ... and point in roughly the same direction on the page (the light axis).
 _PAIR_ANGLE_TOL_DEG = 35.0
-# Sparse bright candidates are usually specular glints rather than full-dome
-# highlights; below this highlight/shadow ratio, keep dark shadow centres.
-_SPARSE_HIGHLIGHT_RATIO = 0.35
+# Sparse or partial bright candidates are usually specular glints rather than
+# full-dome highlights.  Only genuinely symmetric full-dome images (roughly
+# one highlight per shadow, covering almost every shadow) use midpoint pairing.
+_SPARSE_HIGHLIGHT_RATIO = 0.85
+_PAIR_MIN_SHADOW_COVERAGE = 0.85
+# A paired dome radius should stay close to the crescent radii it merges.  Cap
+# runaway combinations of maximum pair distance and outlier lobe radius.
+_PAIR_MAX_RADIUS_FACTOR = 2.25
 # Post-detection border margin in dot radii: clipped edge candidates are
 # unreliable, so discard centres closer than this to any image edge.
 _BORDER_RADIUS_FACTOR = 1.0
@@ -555,10 +560,12 @@ def _pair_highlights_and_shadows(
     with the page's dominant illumination axis.  Anything unpaired is kept
     unchanged so ordinary single-polarity dots still work.
 
-    When bright highlights are sparse relative to dark shadows (below
-    ``_SPARSE_HIGHLIGHT_RATIO``), they are treated as specular glints: keep
-    the shadow centres unchanged and suppress highlights near a shadow instead
-    of shifting centres to pair midpoints and inflating the radius.
+    When highlights are only sparse or partial (below
+    ``_SPARSE_HIGHLIGHT_RATIO`` highlights per shadow, or when fewer than
+    ``_PAIR_MIN_SHADOW_COVERAGE`` of shadows have a matched highlight), they
+    are treated as specular glints on side-lit photos: keep the shadow centres
+    unchanged and suppress highlights near a shadow instead of shifting
+    centres to pair midpoints and inflating the radius.
     """
 
     combined = list(highlights) + list(shadows)
@@ -567,9 +574,10 @@ def _pair_highlights_and_shadows(
 
     radii = [candidate.radius for candidate in highlights]
     radii.extend(candidate.radius for candidate in shadows)
-    reference_diameter = 2.0 * float(np.median(radii))
-    if reference_diameter <= 0.0:
+    reference_radius = float(np.median(radii))
+    if reference_radius <= 0.0:
         return combined
+    reference_diameter = 2.0 * reference_radius
 
     minimum = _PAIR_MIN_DIAMETERS * reference_diameter
     maximum = _PAIR_MAX_DIAMETERS * reference_diameter
@@ -578,7 +586,7 @@ def _pair_highlights_and_shadows(
     # lies in the highlight's own or one immediately adjacent grid cell.
     shadow_grid = _build_spatial_grid(shadows, maximum)
 
-    if len(highlights) / len(shadows) < _SPARSE_HIGHLIGHT_RATIO:
+    def keep_dark_centres() -> list[_Candidate]:
         kept = list(shadows)
         for highlight in highlights:
             cell_x = math.floor(highlight.x / maximum)
@@ -599,6 +607,9 @@ def _pair_highlights_and_shadows(
                 kept.append(highlight)
         return kept
 
+    if len(highlights) / len(shadows) < _SPARSE_HIGHLIGHT_RATIO:
+        return keep_dark_centres()
+
     raw_pairs: list[tuple[float, int, int]] = []
     for highlight_index, highlight in enumerate(highlights):
         cell_x = math.floor(highlight.x / maximum)
@@ -614,7 +625,7 @@ def _pair_highlights_and_shadows(
                         raw_pairs.append((distance, highlight_index, shadow_index))
 
     if not raw_pairs:
-        return combined
+        return keep_dark_centres()
 
     # Estimate the illumination axis from the plausible pairs.  Angles are
     # doubled before averaging so that opposite directions wrap correctly.
@@ -634,7 +645,7 @@ def _pair_highlights_and_shadows(
         )
 
     tolerance = math.radians(_PAIR_ANGLE_TOL_DEG)
-    paired: list[_Candidate] = []
+    matched_pairs: list[tuple[float, int, int]] = []
     used_highlights: set[int] = set()
     used_shadows: set[int] = set()
 
@@ -653,11 +664,24 @@ def _pair_highlights_and_shadows(
 
         used_highlights.add(highlight_index)
         used_shadows.add(shadow_index)
+        matched_pairs.append((distance, highlight_index, shadow_index))
+
+    if len(matched_pairs) / len(shadows) < _PAIR_MIN_SHADOW_COVERAGE:
+        return keep_dark_centres()
+
+    maximum_radius = _PAIR_MAX_RADIUS_FACTOR * reference_radius
+    paired: list[_Candidate] = []
+    for distance, highlight_index, shadow_index in matched_pairs:
+        highlight = highlights[highlight_index]
+        shadow = shadows[shadow_index]
         paired.append(
             _Candidate(
                 0.5 * (highlight.x + shadow.x),
                 0.5 * (highlight.y + shadow.y),
-                0.5 * distance + max(highlight.radius, shadow.radius),
+                min(
+                    0.5 * distance + max(highlight.radius, shadow.radius),
+                    maximum_radius,
+                ),
                 max(highlight.quality, shadow.quality),
             )
         )
