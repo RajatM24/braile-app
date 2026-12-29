@@ -86,6 +86,12 @@ _BORDER_RADIUS_FACTOR = 1.0
 # Adaptive threshold offsets (Gaussian C) for dark and bright polarity masks.
 _ADAPTIVE_C_DARK = 11.25
 _ADAPTIVE_C_BRIGHT = 10.0
+# Tiny images use OpenCV's own GaussianBlur directly; larger photos use an
+# equivalent fast fixed-point implementation (see _gaussian_blur_8u).
+_FAST_BLUR_MIN_SIDE = 32
+# OpenCV's 8-bit GaussianBlur quantizes kernel weights to 1/256 with error
+# diffusion (ufixedpoint16, fixedShift = 8).
+_GAUSSIAN_FIXED_SHIFT = 8
 
 
 class _Candidate(NamedTuple):
@@ -151,12 +157,94 @@ def _prepare_gray(bgr: np.ndarray) -> np.ndarray:
     return cv2.bilateralFilter(gray, 5, 40, 40)
 
 
+def _quantized_gaussian_kernel_8u(kernel_size: int, sigma: float) -> np.ndarray:
+    """Reproduce OpenCV's bit-exact 8-bit GaussianBlur fixed-point kernel.
+
+    OpenCV's 8U ``GaussianBlur`` does not use a floating-point kernel: it
+    quantizes the symmetric Gaussian to 1/256 units with error diffusion and
+    forces the weights to sum to 256.  For large sigmas most weights come out
+    as 0/1/2.  Recreating that integer kernel lets us apply the same filter
+    with OpenCV's SIMD float separable-convolution path, producing bit-exact
+    identical pixels roughly 100x faster than the scalar fixed-point path.
+    """
+
+    half = kernel_size // 2
+    exponent_scale = -0.125 / (sigma * sigma)
+    values = [
+        math.exp(((1 - kernel_size + 2 * index) ** 2) * exponent_scale)
+        for index in range(half)
+    ]
+    normalization = 1.0 / (2.0 * sum(values) + 1.0)
+
+    scale = float(1 << _GAUSSIAN_FIXED_SHIFT)
+    weights = np.zeros(kernel_size, dtype=np.uint16)
+    error = 0.0
+    outer_sum = 0
+    for index, value in enumerate(values):
+        adjusted = value * normalization * scale + error
+        quantized = int(math.floor(adjusted + 0.5))
+        error = adjusted - quantized
+        weights[index] = quantized
+        weights[kernel_size - 1 - index] = quantized
+        outer_sum += quantized
+    weights[half] = int(scale) - 2 * outer_sum
+    return weights
+
+
+def _gaussian_blur_8u(gray: np.ndarray, sigma: float) -> np.ndarray:
+    """Bit-exact fast equivalent of ``cv2.GaussianBlur(gray, (0, 0), sigma)``.
+
+    For an 8-bit image OpenCV chooses a ``6*sigma + 1`` kernel and applies its
+    fixed-point kernel with a horizontal and vertical pass, rounding the
+    Q16 result back to uint8.  Using that quantized kernel as a float32
+    separable filter keeps every intermediate value an exact integer below
+    2^24, then applies the same ``(sum + 32768) >> 16`` rounding.  The result
+    matches ``cv2.GaussianBlur`` bit-for-bit while avoiding its very slow
+    scalar loop for long kernels.
+    """
+
+    height, width = gray.shape[:2]
+    if (
+        gray.dtype != np.uint8
+        or min(height, width) < _FAST_BLUR_MIN_SIDE
+        or height == 1
+        or width == 1
+    ):
+        return cv2.GaussianBlur(gray, (0, 0), sigmaX=sigma, sigmaY=sigma)
+
+    kernel_size = int(round(sigma * 6.0 + 1.0)) | 1
+    weights = _quantized_gaussian_kernel_8u(kernel_size, sigma).astype(np.float32)
+    row_kernel = weights.reshape(1, kernel_size)
+    column_kernel = weights.reshape(kernel_size, 1)
+    identity_kernel = np.ones((1, 1), dtype=np.float32)
+
+    horizontal = cv2.sepFilter2D(
+        gray,
+        cv2.CV_32F,
+        row_kernel,
+        identity_kernel,
+        borderType=cv2.BORDER_REFLECT_101,
+    )
+    vertical = cv2.sepFilter2D(
+        horizontal,
+        cv2.CV_32F,
+        identity_kernel,
+        column_kernel,
+        borderType=cv2.BORDER_REFLECT_101,
+    )
+    raw = np.rint(vertical).astype(np.uint32)
+    rounded = (raw + (1 << (_GAUSSIAN_FIXED_SHIFT * 2 - 1))) >> (
+        _GAUSSIAN_FIXED_SHIFT * 2
+    )
+    return np.minimum(rounded, 255).astype(np.uint8)
+
+
 def _flatten_illumination(gray: np.ndarray) -> np.ndarray:
     """Remove uneven lighting by dividing out a heavily blurred background."""
 
     height, width = gray.shape[:2]
     sigma = max(5.0, min(height, width) / 6.0)
-    background = cv2.GaussianBlur(gray, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    background = _gaussian_blur_8u(gray, sigma)
     background = np.maximum(background, 1)
     flat = cv2.divide(gray, background, scale=128.0)
 
@@ -357,17 +445,48 @@ def _filter_by_consensus(candidates: list[_Candidate]) -> list[_Candidate]:
 
 
 def _deduplicate(candidates: list[_Candidate]) -> list[_Candidate]:
-    """Greedily merge detections that describe the same physical dot."""
+    """Greedily merge detections that describe the same physical dot.
 
+    Candidates are visited by descending radius (stable order preserves the
+    original tie-breaking).  A spatial hash grid with cell size
+    ``1.5 * max_radius`` guarantees every possible duplicate lies in the
+    candidate's own or one adjacent cell, making the merge O(n) instead of
+    O(n^2) with identical results.
+    """
+
+    ordered = sorted(candidates, key=lambda item: -item.radius)
+    if len(ordered) <= 1:
+        return ordered
+
+    max_radius = float(ordered[0].radius)
+    cell_size = 1.5 * max_radius if max_radius > 0.0 else 1.0
     unique: list[_Candidate] = []
-    for candidate in sorted(candidates, key=lambda item: -item.radius):
-        is_duplicate = any(
-            (candidate.x - other.x) ** 2 + (candidate.y - other.y) ** 2
-            <= (0.75 * (candidate.radius + other.radius)) ** 2
-            for other in unique
-        )
+    grid: dict[tuple[int, int], list[_Candidate]] = {}
+
+    for candidate in ordered:
+        cell_x = math.floor(candidate.x / cell_size)
+        cell_y = math.floor(candidate.y / cell_size)
+        is_duplicate = False
+        for neighbour_x in (cell_x - 1, cell_x, cell_x + 1):
+            if is_duplicate:
+                break
+            for neighbour_y in (cell_y - 1, cell_y, cell_y + 1):
+                bucket = grid.get((neighbour_x, neighbour_y))
+                if not bucket:
+                    continue
+                for other in bucket:
+                    if (
+                        (candidate.x - other.x) ** 2
+                        + (candidate.y - other.y) ** 2
+                        <= (0.75 * (candidate.radius + other.radius)) ** 2
+                    ):
+                        is_duplicate = True
+                        break
+                if is_duplicate:
+                    break
         if not is_duplicate:
             unique.append(candidate)
+            grid.setdefault((cell_x, cell_y), []).append(candidate)
     return unique
 
 
@@ -405,6 +524,21 @@ def _hough_candidates(flat: np.ndarray, gate: float) -> list[_Candidate]:
     return candidates
 
 
+def _build_spatial_grid(
+    candidates: list[_Candidate], cell_size: float
+) -> dict[tuple[int, int], list[int]]:
+    """Index candidate positions by floor-divided grid cell."""
+
+    grid: dict[tuple[int, int], list[int]] = {}
+    for index, candidate in enumerate(candidates):
+        key = (
+            math.floor(candidate.x / cell_size),
+            math.floor(candidate.y / cell_size),
+        )
+        grid.setdefault(key, []).append(index)
+    return grid
+
+
 def _pair_highlights_and_shadows(
     highlights: list[_Candidate], shadows: list[_Candidate]
 ) -> list[_Candidate]:
@@ -440,23 +574,44 @@ def _pair_highlights_and_shadows(
     minimum = _PAIR_MIN_DIAMETERS * reference_diameter
     maximum = _PAIR_MAX_DIAMETERS * reference_diameter
 
+    # With cell size == maximum, any shadow within ``maximum`` of a highlight
+    # lies in the highlight's own or one immediately adjacent grid cell.
+    shadow_grid = _build_spatial_grid(shadows, maximum)
+
     if len(highlights) / len(shadows) < _SPARSE_HIGHLIGHT_RATIO:
         kept = list(shadows)
         for highlight in highlights:
-            nearest_distance = min(
-                math.hypot(highlight.x - shadow.x, highlight.y - shadow.y)
-                for shadow in shadows
-            )
+            cell_x = math.floor(highlight.x / maximum)
+            cell_y = math.floor(highlight.y / maximum)
+            nearest_distance = math.inf
+            for neighbour_x in (cell_x - 1, cell_x, cell_x + 1):
+                for neighbour_y in (cell_y - 1, cell_y, cell_y + 1):
+                    for shadow_index in shadow_grid.get(
+                        (neighbour_x, neighbour_y), ()
+                    ):
+                        shadow = shadows[shadow_index]
+                        distance = math.hypot(
+                            highlight.x - shadow.x, highlight.y - shadow.y
+                        )
+                        if distance < nearest_distance:
+                            nearest_distance = distance
             if nearest_distance > maximum:
                 kept.append(highlight)
         return kept
 
     raw_pairs: list[tuple[float, int, int]] = []
     for highlight_index, highlight in enumerate(highlights):
-        for shadow_index, shadow in enumerate(shadows):
-            distance = math.hypot(highlight.x - shadow.x, highlight.y - shadow.y)
-            if minimum <= distance <= maximum:
-                raw_pairs.append((distance, highlight_index, shadow_index))
+        cell_x = math.floor(highlight.x / maximum)
+        cell_y = math.floor(highlight.y / maximum)
+        for neighbour_x in (cell_x - 1, cell_x, cell_x + 1):
+            for neighbour_y in (cell_y - 1, cell_y, cell_y + 1):
+                for shadow_index in shadow_grid.get((neighbour_x, neighbour_y), ()):
+                    shadow = shadows[shadow_index]
+                    distance = math.hypot(
+                        highlight.x - shadow.x, highlight.y - shadow.y
+                    )
+                    if minimum <= distance <= maximum:
+                        raw_pairs.append((distance, highlight_index, shadow_index))
 
     if not raw_pairs:
         return combined

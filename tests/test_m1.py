@@ -17,7 +17,9 @@ import pytest
 from src.contracts import DotDetectionResult
 from src.m1_dot_detect import (
     _Candidate,
+    _deduplicate,
     _filter_border_candidates,
+    _gaussian_blur_8u,
     _pair_highlights_and_shadows,
     detect_dots,
 )
@@ -453,6 +455,115 @@ def test_pairing_handles_missing_shadows() -> None:
     result = _pair_highlights_and_shadows(highlights, [])
 
     assert result == highlights
+
+
+def _realistic_gray_page() -> np.ndarray:
+    """Deterministic textured page with illumination gradient and dots."""
+
+    height, width = 256, 384
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    canvas = (
+        150.0
+        + 25.0 * (xx / float(width))
+        + 12.0 * np.sin(xx / 37.0)
+        + 8.0 * np.cos(yy / 23.0)
+    )
+    for centre in (
+        (60, 70),
+        (130, 90),
+        (210, 60),
+        (280, 140),
+        (110, 180),
+        (240, 215),
+    ):
+        cv2.circle(canvas, centre, 7, 55.0, -1, cv2.LINE_AA)
+    rng = np.random.default_rng(17)
+    canvas += rng.normal(0.0, 5.0, canvas.shape).astype(np.float32)
+    return np.clip(canvas, 0.0, 255.0).astype(np.uint8)
+
+
+@pytest.mark.parametrize("sigma", [5.0, 53.0, 175.0])
+def test_fast_gaussian_blur_matches_cv2_bit_exact(sigma: float) -> None:
+    gray = _realistic_gray_page()
+
+    expected = cv2.GaussianBlur(gray, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    actual = _gaussian_blur_8u(gray, sigma)
+
+    assert actual.dtype == expected.dtype
+    assert np.array_equal(actual, expected)
+
+
+def test_deduplicate_handles_empty_and_descending_radius_order() -> None:
+    assert _deduplicate([]) == []
+
+    small = _Candidate(100.0, 100.0, 2.0, 0.5)
+    large = _Candidate(101.0, 100.0, 8.0, 0.9)
+    assert _deduplicate([small, large]) == [large]
+
+    # Equal radii preserve input order for deterministic tie-breaking.
+    first = _Candidate(200.0, 200.0, 5.0, 0.9)
+    second = _Candidate(201.0, 200.0, 5.0, 0.8)
+    assert _deduplicate([first, second]) == [first]
+    assert _deduplicate([second, first]) == [second]
+
+
+def test_deduplicate_greedy_clusters_and_cell_boundary_straddling() -> None:
+    # Two candidates in diagonally adjacent cells (cell size 15) merge.
+    left = _Candidate(14.9, 14.9, 10.0, 0.9)
+    right = _Candidate(15.1, 15.1, 10.0, 0.8)
+    assert _deduplicate([left, right]) == [left]
+
+    # Greedy merge: bridge conflicts with first and survivor, but is dropped
+    # itself and cannot suppress survivor.
+    first = _Candidate(10.0, 10.0, 10.0, 0.9)
+    bridge = _Candidate(24.0, 10.0, 10.0, 0.8)
+    survivor = _Candidate(38.0, 10.0, 10.0, 0.7)
+    assert _deduplicate([first, bridge, survivor]) == [first, survivor]
+
+
+def test_pairing_shortest_distance_wins_on_overlapping_points() -> None:
+    highlight0 = _Candidate(0.0, 0.0, 5.0, 0.9)
+    highlight1 = _Candidate(6.0, 0.0, 5.0, 0.8)
+    shadow0 = _Candidate(12.0, 0.0, 5.0, 0.7)
+    shadow1 = _Candidate(21.0, 0.0, 5.0, 0.6)
+
+    result = _pair_highlights_and_shadows(
+        [highlight0, highlight1], [shadow0, shadow1]
+    )
+
+    # H1-S0 (distance 6) is greedily chosen before the longer H0-S0 (12).
+    paired = _Candidate(9.0, 0.0, 8.0, 0.8)
+    assert result == [paired, highlight0, shadow1]
+
+
+def test_pairing_breaks_equal_distance_ties_by_index_and_cell_boundary() -> None:
+    highlight0 = _Candidate(100.0, 100.0, 5.0, 0.9)
+    highlight1 = _Candidate(110.0, 100.0, 5.0, 0.8)
+    shadow0 = _Candidate(104.0, 100.0, 5.0, 0.7)
+    shadow1 = _Candidate(106.0, 100.0, 5.0, 0.6)
+
+    result = _pair_highlights_and_shadows(
+        [highlight0, highlight1], [shadow0, shadow1]
+    )
+
+    # H0-S1 and H1-S0 both have distance 6; tuple sorting picks (6, 0, 1)
+    # first, then (6, 1, 0). Both disjoint pairs are emitted in that order.
+    paired_first = _Candidate(103.0, 100.0, 8.0, 0.9)
+    paired_second = _Candidate(107.0, 100.0, 8.0, 0.8)
+    assert result == [paired_first, paired_second]
+
+    # Pair members straddling a grid-cell corner still find each other.
+    corner_highlight = _Candidate(10.0, 14.9, 5.0, 0.9)
+    corner_shadow = _Candidate(16.0, 15.1, 5.0, 0.8)
+    corner_result = _pair_highlights_and_shadows(
+        [corner_highlight], [corner_shadow]
+    )
+    assert len(corner_result) == 1
+    assert corner_result[0].x == pytest.approx(13.0)
+    assert corner_result[0].y == pytest.approx(15.0)
+    assert corner_result[0].radius == pytest.approx(
+        0.5 * math.hypot(6.0, 0.2) + 5.0
+    )
 
 
 def test_border_filter_rejects_edge_candidates_and_keeps_interior() -> None:
