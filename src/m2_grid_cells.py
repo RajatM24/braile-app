@@ -188,6 +188,228 @@ def _cluster_rows(
     ]
 
 
+@dataclass(frozen=True)
+class _PageWarp:
+    """Small smooth vertical warp used to straighten slightly curved/tilted pages.
+
+    The detector already performs a global deskew, but photographed pages still
+    show mild residual perspective or paper curvature.  A residual slope that
+    varies slowly from the top to the bottom of the page makes a single global
+    row-clustering pass mix adjacent dot rows.  The warp maps ``y`` to
+    ``y - (a*X + b*X*Y + c*X^2)`` with normalized page coordinates ``X, Y`` in
+    ``[-1, 1]``; ``b`` captures the fan-shaped perspective term while ``a`` and
+    ``c`` capture residual rotation and curvature.  It is only activated when
+    it gives a clear projection-sharpness gain.
+    """
+
+    cx: float
+    cy: float
+    half_width: float
+    half_height: float
+    a: float = 0.0
+    b: float = 0.0
+    c: float = 0.0
+
+    @property
+    def active(self) -> bool:
+        return abs(self.a) + abs(self.b) + abs(self.c) > 1e-9
+
+    def _shift(self, x: float, y: float) -> float:
+        if not self.active:
+            return 0.0
+        width = max(self.half_width, 1e-6)
+        height = max(self.half_height, 1e-6)
+        nx = (x - self.cx) / width
+        ny = (y - self.cy) / height
+        return self.a * nx + self.b * nx * ny + self.c * nx * nx
+
+    def corrected_y(self, x: float, y: float) -> float:
+        return y - self._shift(x, y)
+
+    def original_y(self, x: float, corrected_y: float) -> float:
+        """Invert the smoother mapping for drawing in image coordinates."""
+
+        if not self.active:
+            return corrected_y
+        estimate = corrected_y
+        for _ in range(4):
+            estimate = corrected_y + self._shift(x, estimate)
+        return estimate
+
+
+def _projection_sharpness(values: np.ndarray, sigma: float) -> float:
+    """Gaussian-smoothed horizontal projection energy of row coordinates."""
+
+    if values.size == 0:
+        return 0.0
+    low = float(values.min()) - 3.0 * sigma
+    high = float(values.max()) + 3.0 * sigma
+    if high - low < 1.0:
+        return 0.0
+    bins = np.arange(low, high + 1.0, 1.0)
+    histogram, _ = np.histogram(values, bins=bins)
+    if histogram.size == 0:
+        return 0.0
+    radius = max(1, int(math.ceil(3.0 * sigma)))
+    offsets = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (offsets / max(sigma, 1e-6)) ** 2)
+    kernel_sum = float(kernel.sum())
+    if kernel_sum <= 0.0:
+        return 0.0
+    kernel /= kernel_sum
+    smoothed = np.convolve(histogram.astype(np.float64), kernel, mode="same")
+    return float(np.dot(smoothed, smoothed))
+
+
+def _estimate_page_warp(
+    dots: Sequence[tuple[float, float]], dy: float
+) -> _PageWarp:
+    """Fit a gentle bilinear vertical warp from row projection sharpness."""
+
+    if len(dots) < 80 or dy <= 0.0:
+        return _PageWarp(0.0, 0.0, 1.0, 1.0)
+
+    xs = np.asarray([point[0] for point in dots], dtype=np.float64)
+    ys = np.asarray([point[1] for point in dots], dtype=np.float64)
+    x_span = float(xs.max() - xs.min())
+    y_span = float(ys.max() - ys.min())
+    # A warp has three free parameters and is only meaningful on a real
+    # multi-line page.  Guarding on coverage prevents tiny/synthetic fixtures
+    # with only a couple of rows from being over-fitted.
+    if x_span < 0.5 * dy or y_span < 8.0 * dy:
+        return _PageWarp(0.0, 0.0, 1.0, 1.0)
+
+    cx = float(xs.mean())
+    cy = float(ys.mean())
+    half_width = max(1.0, 0.5 * x_span)
+    half_height = max(1.0, 0.5 * y_span)
+    X = (xs - cx) / half_width
+    Y = (ys - cy) / half_height
+    basis = np.stack(
+        [X, X * Y, X * X],
+        axis=1,
+    )
+    sigma = max(1.2, 0.35 * dy)
+
+    def score(coefficients: np.ndarray) -> float:
+        corrected = ys - basis @ coefficients
+        return _projection_sharpness(corrected, sigma)
+
+    best = np.zeros(3, dtype=np.float64)
+    best_score = score(best)
+    baseline = best_score
+    if baseline <= 0.0:
+        return _PageWarp(0.0, 0.0, 1.0, 1.0)
+
+    shift_limit = max(18.0, 0.18 * half_width)
+    limits = np.array([shift_limit, shift_limit, 0.65 * shift_limit])
+    initial_spans = np.array(
+        [max(18.0, 0.09 * half_width), max(18.0, 0.09 * half_width), max(10.0, 0.05 * half_width)]
+    )
+
+    spans = initial_spans.copy()
+    for _ in range(6):
+        for _ in range(3):
+            improved = False
+            for index in range(3):
+                center = float(best[index])
+                span = float(spans[index])
+                candidates = np.linspace(center - span, center + span, 9)
+                for value in candidates:
+                    if abs(float(value)) > float(limits[index]):
+                        continue
+                    trial = best.copy()
+                    trial[index] = value
+                    trial_score = score(trial)
+                    if trial_score > best_score + 1e-9:
+                        best = trial
+                        best_score = trial_score
+                        improved = True
+            if not improved:
+                break
+        spans *= 0.5
+
+    gain = best_score / baseline
+    max_shift = float(abs(best[0]) + abs(best[1]) + abs(best[2]))
+    if gain < 1.008 or max_shift < 0.04 * dy:
+        return _PageWarp(cx, cy, half_width, half_height)
+    return _PageWarp(
+        cx,
+        cy,
+        half_width,
+        half_height,
+        float(best[0]),
+        float(best[1]),
+        float(best[2]),
+    )
+
+
+def _cluster_rows_robust(
+    dots: Sequence[tuple[float, float]], dy: float
+) -> list[_Row]:
+    """Cluster dots into narrow dot rows without chaining neighbouring rows.
+
+    Dots are linked within ``0.35 * dy`` in Y (the allowed within-row spread).
+    A chain that becomes taller than roughly 0.8 * ``dy`` is split at its
+    largest internal gap.  Finally, tiny fragments separated by less than
+    ``0.62 * dy`` are recombined, which absorbs jitter-split rows and isolated
+    false detections sitting on the edge of a true row without ever merging two
+    genuine dot rows (those are about one ``dy`` apart).
+    """
+
+    tolerance = max(1.0, 0.35 * dy)
+    ordered = sorted(dots, key=lambda point: point[1])
+    if not ordered:
+        return []
+
+    groups: list[list[tuple[float, float]]] = [[ordered[0]]]
+    for point in ordered[1:]:
+        if point[1] - groups[-1][-1][1] <= tolerance:
+            groups[-1].append(point)
+        else:
+            groups.append([point])
+
+    max_span = 2.2 * tolerance
+    min_split_gap = 0.5 * tolerance
+    split_groups: list[list[tuple[float, float]]] = []
+    stack = groups[::-1]
+    while stack:
+        group = stack.pop()
+        if len(group) > 2 and group[-1][1] - group[0][1] > max_span:
+            gaps = [
+                group[index + 1][1] - group[index][1]
+                for index in range(len(group) - 1)
+            ]
+            split_index = max(range(len(gaps)), key=lambda index: gaps[index])
+            if gaps[split_index] >= min_split_gap:
+                stack.append(group[split_index + 1 :])
+                stack.append(group[: split_index + 1])
+                continue
+        split_groups.append(group)
+    split_groups.sort(key=lambda group: group[0][1])
+
+    rows = [
+        _Row(y=mean(point[1] for point in group), points=list(group))
+        for group in split_groups
+    ]
+    if not rows:
+        return []
+
+    merge_tolerance = 0.62 * dy
+    merged: list[_Row] = []
+    for row in rows:
+        if merged and row.y - merged[-1].y < merge_tolerance:
+            combined = merged[-1].points + row.points
+            combined.sort(key=lambda point: point[1])
+            merged[-1] = _Row(
+                y=mean(point[1] for point in combined),
+                points=combined,
+            )
+        else:
+            merged.append(row)
+    return merged
+
+
 # Ratios a horizontal dot gap can take relative to the intra-cell dot spacing
 # ``dx``.  Within one dot row the possible gaps are ``dx`` (left to right
 # column of a cell) and ``1.5 * dx`` (right column to the next cell's left
@@ -313,143 +535,245 @@ def _estimate_vertical_spacing(
     return 0.5 * smallest
 
 
-def _assign_row_to_lattice(
-    y: float, offset: float, line_pitch: float, dy: float
-) -> tuple[int, int]:
-    """Assign one row's y coordinate to a text-line index and a slot 0..2."""
+@dataclass(frozen=True)
+class _LinePlacement:
+    """One candidate placement of a row group into the three line slots."""
 
-    line_index = math.floor((y - offset) / line_pitch)
-    relative = y - offset - line_index * line_pitch  # in [0, line_pitch)
-
-    # A row close to the end of the period actually belongs to the next line's
-    # top slot; this happens when the fitted pitch is a little too small.
-    if relative > (line_pitch + 2.0 * dy) / 2.0:
-        return line_index + 1, 0
-
-    slot = min(
-        range(_ROWS_PER_CELL),
-        key=lambda candidate: abs(relative - candidate * dy),
-    )
-    return line_index, slot
+    top: float
+    slots: tuple[int, ...]
+    fit_cost: float
 
 
-def _lattice_score(
-    rows: Sequence[_Row], offset: float, line_pitch: float, dy: float
-) -> float:
-    """Squared deviation of all rows from the expected line/slot lattice."""
+@dataclass
+class _LineDPState:
+    """Dynamic-programming state for partitioning rows into text lines."""
 
-    total = 0.0
-    for row in rows:
-        relative = (row.y - offset) % line_pitch
-        distance = min(
-            abs(relative - slot * dy) for slot in range(_ROWS_PER_CELL)
+    cost: float
+    last_top: float | None
+    previous: _LineDPState | None
+    start: int = -1
+    end: int = -1
+    slots: tuple[int, ...] = ()
+
+    def with_line(
+        self,
+        cost: float,
+        placement: _LinePlacement,
+        start: int,
+        end: int,
+    ) -> _LineDPState:
+        return _LineDPState(
+            cost=cost,
+            last_top=placement.top,
+            previous=self,
+            start=start,
+            end=end,
+            slots=placement.slots,
         )
-        # A row just before the next line's top slot is also a good fit.
-        distance = min(distance, line_pitch - relative)
-        total += distance * distance
-    return total
 
 
-def _select_lattice_offset(
-    ordered: Sequence[_Row], line_pitch: float, dy: float
+def _weighted_row_count(rows: Sequence[_Row]) -> list[float]:
+    return [float(max(1, len(row.points))) for row in rows]
+
+
+def _fit_line_placement(
+    rows: Sequence[_Row],
+    slots: Sequence[int],
+    dy: float,
+    max_residual: float = 0.45,
+) -> _LinePlacement | None:
+    """Fit a top baseline for ``rows`` placed in the given vertical slots."""
+
+    weights = _weighted_row_count(rows)
+    total_weight = sum(weights)
+    if total_weight <= 0.0:
+        return None
+
+    top = sum(
+        weight * (row.y - slot * dy)
+        for row, slot, weight in zip(rows, slots, weights)
+    ) / total_weight
+    residuals = [
+        (row.y - (top + slot * dy)) / dy
+        for row, slot in zip(rows, slots)
+    ]
+    if any(abs(residual) > max_residual for residual in residuals):
+        return None
+
+    fit_cost = 2.0 * sum(
+        weight * residual * residual
+        for weight, residual in zip(weights, residuals)
+    ) / total_weight
+    # Tiny phase bias makes ties (notably an isolated one-row line) prefer the
+    # top slot instead of arbitrarily choosing a shifted vertical phase.
+    fit_cost += 1e-7 * sum(slots)
+    return _LinePlacement(top=top, slots=tuple(slots), fit_cost=fit_cost)
+
+
+def _detect_full_line_anchors(
+    rows: Sequence[_Row], dy: float
+) -> tuple[list[tuple[int, _LinePlacement]], list[bool]]:
+    """Find unambiguous three-row lines that must stay anchored in phase.
+
+    Rows separated by approximately one dot spacing form an intra-line run.
+    Normally such a run has length three.  A stray detection immediately above
+    or below a real line can extend the run to four or more rows; picking the
+    first three eagerly would anchor the stray dot as a real row and shift the
+    rest of the line out of phase.  Instead, the strongest three-row window in
+    each run is chosen as the anchor and any leftover rows are left for the
+    sparse-line dynamic program to ignore or place on their own.
+    """
+
+    n = len(rows)
+    anchors: list[tuple[int, _LinePlacement]] = []
+    anchored = [False] * n
+    min_gap = 0.65 * dy
+    max_gap = 1.35 * dy
+    index = 0
+    while index < n:
+        run_end = index + 1
+        while run_end < n:
+            gap = rows[run_end].y - rows[run_end - 1].y
+            if min_gap <= gap <= max_gap:
+                run_end += 1
+            else:
+                break
+
+        if run_end - index >= _ROWS_PER_CELL:
+            best_index: int | None = None
+            best_key: tuple[int, float, int] | None = None
+            for start in range(index, run_end - _ROWS_PER_CELL + 1):
+                placement = _fit_line_placement(
+                    rows[start : start + _ROWS_PER_CELL],
+                    (0, 1, 2),
+                    dy,
+                    max_residual=0.45,
+                )
+                if placement is None:
+                    continue
+                weight = sum(
+                    len(row.points)
+                    for row in rows[start : start + _ROWS_PER_CELL]
+                )
+                # Prefer the heaviest triplet (the real line over a stray dot);
+                # break ties by fit quality and then the earlier window.
+                key = (weight, -round(placement.fit_cost, 9), -start)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_index = start
+            if best_index is not None:
+                placement = _fit_line_placement(
+                    rows[best_index : best_index + _ROWS_PER_CELL],
+                    (0, 1, 2),
+                    dy,
+                    max_residual=0.45,
+                )
+                if placement is not None:
+                    anchors.append((best_index, placement))
+                    for member in range(
+                        best_index, best_index + _ROWS_PER_CELL
+                    ):
+                        anchored[member] = True
+        index = run_end
+    return anchors, anchored
+
+
+def _estimate_empirical_line_pitch(
+    rows: Sequence[_Row],
+    anchors: Sequence[tuple[int, _LinePlacement]],
+    dy: float,
 ) -> float:
-    """Pick the best line offset from candidate row-to-slot placements."""
+    """Estimate the page's actual line pitch from consecutive 3-row lines."""
 
-    # Candidate line offsets come from placing each observed row in each of the
-    # three possible dot slots.  Scoring them selects the best global lattice.
-    candidates: list[float] = []
-    for row in ordered:
-        for slot in range(_ROWS_PER_CELL):
-            candidates.append((row.y - slot * dy) % line_pitch)
-    candidates.sort()
+    physical = _LINE_PITCH_RATIO * dy
+    if len(anchors) < 2:
+        return physical
+    tops = [placement.top for _, placement in anchors]
+    differences = [second - first for first, second in zip(tops, tops[1:])]
+    direct = [
+        difference
+        for difference in differences
+        if 3.05 * dy <= difference <= 5.15 * dy
+    ]
+    if direct:
+        return _median(direct, physical)
 
-    # De-duplicate near-identical offsets so the tie-break stays deterministic.
-    unique_candidates: list[float] = []
-    dedupe_tolerance = max(1e-6, 0.02 * dy)
-    for candidate in candidates:
-        if not unique_candidates or candidate - unique_candidates[-1] > dedupe_tolerance:
-            unique_candidates.append(candidate)
+    # If every pair of full lines has a sparse/blank line in between, divide
+    # the observed spacing by the nearest integer number of line pitches.
+    normalised: list[float] = []
+    for difference in differences:
+        if difference <= 0.0:
+            continue
+        steps = max(1, int(round(difference / physical)))
+        if steps > 4:
+            continue
+        candidate = difference / steps
+        if 3.4 * dy <= candidate <= 4.9 * dy:
+            normalised.append(candidate)
+    if normalised:
+        return _median(normalised, physical)
+    return physical
 
-    anchor = ordered[0].y % line_pitch
-    return min(
-        unique_candidates,
-        key=lambda candidate: (
-            round(_lattice_score(ordered, candidate, line_pitch, dy), 6),
-            _circular_distance(candidate - anchor, line_pitch),
-        ),
-    )
 
+def _line_candidates(
+    rows: Sequence[_Row], dy: float
+) -> list[_LinePlacement]:
+    """All geometrically plausible slot placements for a contiguous row group."""
 
-def _refine_lattice_fit(
-    ordered: Sequence[_Row], offset: float, line_pitch: float, dy: float
-) -> tuple[float, float]:
-    """Refine line offset and pitch from the rows' own line-top estimates."""
-
-    # This tolerates small scanner/printing variations in the physical line pitch.
-    for _ in range(4):
-        tops: dict[int, list[float]] = {}
-        for row in ordered:
-            line_index, slot = _assign_row_to_lattice(
-                row.y, offset, line_pitch, dy
+    count = len(rows)
+    if count == 1:
+        row = rows[0]
+        return [
+            _LinePlacement(
+                top=row.y - slot * dy,
+                slots=(slot,),
+                fit_cost=1e-7 * slot,
             )
-            tops.setdefault(line_index, []).append(row.y - slot * dy)
+            for slot in range(_ROWS_PER_CELL)
+        ]
 
-        if len(tops) < 2:
-            break
+    if count == 2:
+        patterns = ((0, 1), (0, 2), (1, 2))
+    elif count == 3:
+        patterns = ((0, 1, 2),)
+    else:
+        return []
 
-        line_indices = sorted(tops)
-        top_estimates = [_median(tops[index]) for index in line_indices]
-        mean_index = mean(line_indices)
-        mean_top = mean(top_estimates)
-        denominator = sum(
-            (index - mean_index) ** 2 for index in line_indices
-        )
-        if denominator > 1e-9:
-            slope = sum(
-                (index - mean_index) * (top - mean_top)
-                for index, top in zip(line_indices, top_estimates)
-            ) / denominator
-            physical_pitch = _LINE_PITCH_RATIO * dy
-            if 0.85 * physical_pitch <= slope <= 1.15 * physical_pitch:
-                line_pitch = slope
-
-        offset = _median(
-            [
-                top - index * line_pitch
-                for index, top in zip(line_indices, top_estimates)
-            ],
-            offset,
-        )
-
-    return offset, line_pitch
+    placements: list[_LinePlacement] = []
+    for pattern in patterns:
+        placement = _fit_line_placement(rows, pattern, dy)
+        if placement is not None:
+            placements.append(placement)
+    return placements
 
 
-def _group_rows_by_line(
-    ordered: Sequence[_Row], offset: float, line_pitch: float, dy: float
-) -> list[list[_Row]]:
-    """Assign rows to lattice lines and return them in line order."""
-
-    grouped: dict[int, list[_Row]] = {}
-    for row in ordered:
-        line_index, slot = _assign_row_to_lattice(
-            row.y, offset, line_pitch, dy
-        )
-        row.slot = slot
-        grouped.setdefault(line_index, []).append(row)
-
-    return [grouped[index] for index in sorted(grouped)]
+def _spacing_cost(
+    previous_top: float | None,
+    current_top: float,
+    line_pitch: float,
+    dy: float,
+) -> float:
+    if previous_top is None:
+        return 0.0
+    delta = current_top - previous_top
+    steps = max(1, int(round(delta / line_pitch)))
+    residual = (delta - steps * line_pitch) / dy
+    return residual * residual
 
 
 def _assign_rows_to_lines(
     rows: Sequence[_Row], dy: float
 ) -> list[list[_Row]]:
-    """Group dot rows into text lines using the physical line-pitch lattice.
+    """Group dot rows into text lines using empirical pitch and phase anchors.
 
-    Simple gap thresholds break down when a whole dot row is missing from a
-    sparse line: the remaining top and bottom rows are then two dot spacings
-    apart, which is almost the same as the gap between adjacent text lines.
-    Braille lines repeat every ``10 mm / 2.4 mm`` dot spacings, so fitting the
-    rows to that periodic lattice is far more reliable.
+    Three-row lines are detected first and fixed as phase anchors.  Sparse lines
+    are then resolved with a short dynamic program that chooses, for each line,
+    its own vertical phase (which slots 0/1/2 its observed rows occupy).  The
+    spacing between consecutive line tops is scored against the empirical page
+    line pitch estimated from the 3-row anchors, so a sparse line can never
+    shift an adjacent full line out of phase.  Tiny isolated row outliers are
+    ignored as noise only when they carry almost no dots and no coherent line
+    placement exists.
     """
 
     if not rows:
@@ -459,20 +783,132 @@ def _assign_rows_to_lines(
         return [[rows[0]]]
 
     ordered = sorted(rows, key=lambda row: row.y)
-    line_pitch = _LINE_PITCH_RATIO * dy
-    offset = _select_lattice_offset(ordered, line_pitch, dy)
-    offset, line_pitch = _refine_lattice_fit(
-        ordered, offset, line_pitch, dy
+    n = len(ordered)
+    anchors, anchored = _detect_full_line_anchors(ordered, dy)
+    anchor_by_start = {index: placement for index, placement in anchors}
+    line_pitch = _estimate_empirical_line_pitch(ordered, anchors, dy)
+
+    median_weight = float(median(len(row.points) for row in ordered))
+    noise_ceiling = (
+        max(1.0, 0.12 * median_weight) if median_weight >= 3.0 else 0.0
     )
-    return _group_rows_by_line(ordered, offset, line_pitch, dy)
+
+    states: list[dict[float | None, _LineDPState]] = [
+        {} for _ in range(n + 1)
+    ]
+    initial = _LineDPState(cost=0.0, last_top=None, previous=None)
+    states[0][None] = initial
+
+    def push(next_index: int, state: _LineDPState) -> None:
+        key = (
+            None
+            if state.last_top is None
+            else round(state.last_top, 4)
+        )
+        existing = states[next_index].get(key)
+        if existing is None or state.cost < existing.cost - 1e-9:
+            states[next_index][key] = state
+
+    for index in range(n):
+        if not states[index]:
+            continue
+        current_states = list(states[index].values())
+
+        if index in anchor_by_start:
+            placement = anchor_by_start[index]
+            for state in current_states:
+                cost = (
+                    state.cost
+                    + placement.fit_cost
+                    + _spacing_cost(
+                        state.last_top, placement.top, line_pitch, dy
+                    )
+                )
+                push(
+                    index + 3,
+                    state.with_line(cost, placement, index, index + 3),
+                )
+            continue
+
+        if anchored[index]:
+            # Interior rows of anchors are only entered as a complete triplet.
+            continue
+
+        for state in current_states:
+            # Optionally ignore a tiny isolated false-positive row.
+            if noise_ceiling > 0.0 and len(ordered[index].points) <= noise_ceiling:
+                skip_cost = 0.02 * len(ordered[index].points)
+                skipped_state = _LineDPState(
+                    cost=state.cost + skip_cost,
+                    last_top=state.last_top,
+                    previous=state,
+                    start=-1,
+                    end=-1,
+                )
+                # Keep the same last_top key but allow reconstruction to skip.
+                push(index + 1, skipped_state)
+
+            for count in (1, 2, 3):
+                end = index + count
+                if end > n:
+                    break
+                if any(anchored[pos] for pos in range(index, end)):
+                    break
+                placements = _line_candidates(ordered[index:end], dy)
+                if not placements:
+                    continue
+                for placement in placements:
+                    cost = (
+                        state.cost
+                        + placement.fit_cost
+                        + _spacing_cost(
+                            state.last_top, placement.top, line_pitch, dy
+                        )
+                    )
+                    new_state = state.with_line(
+                        cost, placement, index, end
+                    )
+                    push(end, new_state)
+
+    final_states = list(states[n].values())
+    if not final_states:
+        # Degenerate fallback: keep the original rows as separate lines.
+        for row in ordered:
+            row.slot = 0
+        return [[row] for row in ordered]
+
+    best = min(final_states, key=lambda state: (round(state.cost, 9), state.last_top or 0.0))
+    selected: list[tuple[int, int, tuple[int, ...]]] = []
+    cursor: _LineDPState | None = best
+    while cursor is not None:
+        if cursor.start >= 0:
+            selected.append((cursor.start, cursor.end, cursor.slots))
+        cursor = cursor.previous
+    selected.reverse()
+
+    line_groups: list[list[_Row]] = []
+    for start, end, slots in selected:
+        line = list(ordered[start:end])
+        for row, slot in zip(line, slots):
+            row.slot = slot
+        line_groups.append(line)
+    return line_groups
 
 
 def _fit_line_geometry(rows: Sequence[_Row], dy: float) -> float:
-    """Fit the top row position of a text line from its known row slots."""
+    """Fit a line's top-row y coordinate from its own dot-row cluster."""
 
-    ordered = sorted(rows, key=lambda row: row.y)
-    top_candidates = [row.y - row.slot * dy for row in ordered]
-    return _median(top_candidates, ordered[0].y)
+    if not rows:
+        return 0.0
+    weights = _weighted_row_count(rows)
+    candidates = [
+        (row.y - row.slot * dy, weight)
+        for row, weight in zip(rows, weights)
+    ]
+    total_weight = sum(weight for _, weight in candidates)
+    if total_weight <= 0.0:
+        return min(row.y for row in rows)
+    return sum(value * weight for value, weight in candidates) / total_weight
 
 
 # ---------------------------------------------------------------------------
@@ -942,7 +1378,19 @@ def dots_to_cells(
     # Use the larger of the reported and observed radius so that a biased
     # ``avg_radius`` can never make the row/column clustering too tight.
     row_tolerance = max(1.0, 1.10 * max(radius, observed_radius))
-    rows = _cluster_rows(dots, row_tolerance)
+    initial_rows = _cluster_rows(dots, row_tolerance)
+    initial_dy = max(1e-6, _estimate_vertical_spacing(initial_rows, fallback_dy))
+
+    # Straighten any residual page tilt/curvature before clustering dot rows.
+    warp = _estimate_page_warp(dots, initial_dy)
+    if warp.active:
+        working_dots = [
+            (x, warp.corrected_y(x, y)) for x, y in dots
+        ]
+    else:
+        working_dots = dots
+
+    rows = _cluster_rows_robust(working_dots, initial_dy)
     dy = _estimate_vertical_spacing(rows, fallback_dy)
     dy = max(1e-6, dy)
 
@@ -1021,10 +1469,11 @@ def dots_to_cells(
                 line_bits.extend([_SPACE_CELL] * max(0, steps - 1))
 
             line_bits.append(bits)
+            debug_top_y = warp.original_y(cell.origin_x, top_y)
             _draw_cell_debug(
                 annotated_image,
                 cell.origin_x,
-                top_y,
+                debug_top_y,
                 dx,
                 dy,
                 radius,

@@ -26,6 +26,7 @@ def _make_detection(
     dot_spacing: float = DOT_SPACING,
     offset: tuple[float, float] = (0.0, 0.0),
     avg_radius: float = DOT_RADIUS,
+    line_pitch_scale: float = 1.0,
 ) -> DotDetectionResult:
     """Synthesise Braille dots for the given per-line cell patterns.
 
@@ -39,7 +40,7 @@ def _make_detection(
     dots: list[tuple[float, float]] = []
     max_tokens = 1
     cell_pitch = 2.5 * dot_spacing
-    line_pitch = (10.0 / 2.4) * dot_spacing
+    line_pitch = (10.0 / 2.4) * dot_spacing * line_pitch_scale
     offset_x, offset_y = offset
 
     for line_index, line in enumerate(lines):
@@ -123,6 +124,75 @@ def test_multi_word_line_inserts_single_space_cell() -> None:
         "000100",
     ]]
     assert result.lines[0].count(SPACE) == 1
+
+
+def test_empirical_line_pitch_handles_long_drifting_page() -> None:
+    # A scanner/print scale error makes the true line pitch 8% larger than the
+    # nominal 10 mm / 2.4 mm ratio.  Eighteen lines accumulate more than a full
+    # line of drift, which a rigid physical-pitch lattice cannot absorb.
+    paragraph = [["111111"] * 6 for _ in range(18)]
+    detection = _make_detection(paragraph, line_pitch_scale=1.08)
+
+    result = dots_to_cells(detection)
+
+    assert result.lines == paragraph
+
+
+def test_sparse_lines_keep_their_vertical_phase() -> None:
+    paragraph = [
+        ["111111", "101010", "010101", "001111"],
+        ["100100"] * 4,  # top dot row only
+        ["111111", "101010", "010101", "001111"],
+        ["010010"] * 4,  # middle dot row only
+        ["111111", "101010", "010101", "001111"],
+        ["001001"] * 4,  # bottom dot row only
+        ["111111", "101010", "010101", "001111"],
+    ]
+    detection = _make_detection(paragraph, line_pitch_scale=1.06)
+
+    result = dots_to_cells(detection)
+
+    assert result.lines == paragraph
+
+
+def test_residual_page_perspective_is_unwarped_before_line_grouping() -> None:
+    paragraph = [["111111"] * 12 for _ in range(14)]
+    detection = _make_detection(paragraph)
+    xs = np.asarray([point[0] for point in detection.dots], dtype=np.float64)
+    ys = np.asarray([point[1] for point in detection.dots], dtype=np.float64)
+    centre_x = float(xs.mean())
+    centre_y = float(ys.mean())
+    half_width = 0.5 * float(xs.max() - xs.min())
+    half_height = 0.5 * float(ys.max() - ys.min())
+    warped_dots = []
+    for x, y in detection.dots:
+        nx = (x - centre_x) / half_width
+        ny = (y - centre_y) / half_height
+        # Residual tilt + perspective fan + paper curvature, all vertical.
+        shift = 8.0 * nx + 18.0 * nx * ny - 3.0 * nx * nx
+        warped_dots.append((x, y + shift))
+    warped = DotDetectionResult(
+        dots=warped_dots,
+        avg_radius=detection.avg_radius,
+        debug_image=detection.debug_image.copy(),
+    )
+
+    result = dots_to_cells(warped)
+
+    assert result.lines == paragraph
+
+
+def test_stray_single_dot_above_full_line_does_not_shift_phase() -> None:
+    paragraph = [["111111"] * 5 for _ in range(5)]
+    detection = _make_detection(paragraph)
+    line_pitch = (10.0 / 2.4) * DOT_SPACING
+    stray_y = MARGIN + 2 * line_pitch - 0.85 * DOT_SPACING
+    stray_x = MARGIN + 0.5 * DOT_SPACING
+    detection.dots.append((stray_x, stray_y))
+
+    result = dots_to_cells(detection)
+
+    assert result.lines == paragraph
 
 
 def test_multi_line_paragraph() -> None:
