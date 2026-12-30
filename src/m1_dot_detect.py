@@ -737,11 +737,11 @@ def _otsu_polarity_masks(flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def _mask_candidates(
     mask: np.ndarray, flat: np.ndarray, gate: float, dark: bool
 ) -> list[_Candidate]:
-    """Extract, consensus-filter and re-centre candidates from one mask."""
+    """Extract and consensus-filter candidates from one mask."""
 
     candidates = _contour_candidates(mask, flat, gate, dark)
     candidates = _filter_by_consensus(candidates)
-    return [_refine_centre(candidate, mask) for candidate in candidates]
+    return candidates
 
 
 def _baseline_candidates(
@@ -837,29 +837,6 @@ def _select_polarity(
     merged = _deduplicate(merged)
     merged = _filter_border_candidates(merged, flat.shape)
     return merged, _candidate_mask(flat.shape, merged)
-
-
-def _refine_centre(candidate: _Candidate, mask: np.ndarray) -> _Candidate:
-    """Re-centre on the blob's pixel centroid inside the mask."""
-
-    height, width = mask.shape[:2]
-    reach = int(max(2, round(candidate.radius * 1.6)))
-    x0 = max(0, int(round(candidate.x)) - reach)
-    x1 = min(width, int(round(candidate.x)) + reach + 1)
-    y0 = max(0, int(round(candidate.y)) - reach)
-    y1 = min(height, int(round(candidate.y)) + reach + 1)
-    if x1 - x0 < 2 or y1 - y0 < 2:
-        return candidate
-
-    window = mask[y0:y1, x0:x1]
-    total = float(window.sum())
-    if total <= 0.0:
-        return candidate
-
-    ys, xs = np.mgrid[y0:y1, x0:x1]
-    centre_x = float((xs * window).sum() / total)
-    centre_y = float((ys * window).sum() / total)
-    return candidate._replace(x=centre_x, y=centre_y)
 
 
 # ---------------------------------------------------------------------------
