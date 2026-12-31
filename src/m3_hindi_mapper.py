@@ -1696,7 +1696,7 @@ def bits_to_hindi(
         enable_correction: When ``True`` (default) apply conservative 1-bit
             Hamming-distance orthographic correction to unknown cells and
             illegal sequences.  When ``False`` decode exactly what is present,
-            reporting every unmapped cell in ``unknown_cells`` (ablation mode).
+            reporting every unmapped cell in ``unknown_cells``.
             Clean, uncorrupted text is identical under both settings.
         language: Built-in table to use: ``"hi"`` (default, Bharati Braille
             Hindi Grade 1), ``"mr"`` (Marathi Devanagari), ``"en"`` (English
@@ -1729,7 +1729,7 @@ def bits_to_hindi(
     lexicon: dict[str, int] | None = None
     if enable_correction and table is None and code == "mr":
         # Exact-language token lexicon only; absence simply disables the
-        # Safe-mode bounded valid-token repair path.
+        # Lexicon-backed bounded valid-token repair path.
         lexicon = get_lexicon(code, model_dir)
 
     unknown: list[str] = []

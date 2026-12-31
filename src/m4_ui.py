@@ -249,7 +249,6 @@ class BrailleApp(ctk.CTk):
         self.minsize(1080, 720)
 
         self.image_path: Path | None = None
-        self.last_results: PipelineResult | None = None
         self._original_image: np.ndarray | None = None
         self._preview_images: dict[str, ctk.CTkImage] = {}
         self._busy = False
@@ -358,7 +357,6 @@ class BrailleApp(ctk.CTk):
         view.pack(
             side="top", fill="both", expand=True, padx=14, pady=(10, 8)
         )
-        self.consumer_view = view
 
         primary = ctk.CTkFrame(view, fg_color="transparent")
         primary.pack(anchor="w", fill="x", pady=(0, 10))
@@ -603,7 +601,6 @@ class BrailleApp(ctk.CTk):
         self._preview_images[name] = ctk_image
 
     def _clear_results(self) -> None:
-        self.last_results = None
         self._recognized_text = ""
         self._has_output = False
         self._set_textbox(self.consumer_output_text, "")
@@ -688,7 +685,6 @@ class BrailleApp(ctk.CTk):
         results: PipelineResult,
     ) -> None:
         self._set_busy(False)
-        self.last_results = results
         _dots_res, _grid_res, text_res = results
 
         self._show_results(text_res)

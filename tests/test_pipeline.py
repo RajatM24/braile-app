@@ -380,7 +380,7 @@ def test_pipeline_recovers_one_bit_shadow_dropped_cell(tmp_path: Path) -> None:
     assert text.hindi_text == "कमल"
     assert text.unknown_cells == []
 
-    # The ablation path must decode the corrupted cell literally.
+    # With correction disabled, the corrupted cell must decode literally.
     baseline = pipeline.bits_to_hindi(grid, enable_correction=False)
     assert baseline.hindi_text == "ँमल"
 
@@ -512,21 +512,21 @@ def test_m4_ui_preview_recovers_after_clearing_image() -> None:
         label = ctk.CTkLabel(root, text="No image loaded")
         label.pack()
         fake_app = SimpleNamespace(
-            preview_labels={"Dot Detection": label},
+            preview_labels={"Original Image": label},
             _preview_images={},
         )
         image = np.zeros((40, 60, 3), dtype=np.uint8)
 
-        ui.BrailleApp._set_preview(fake_app, "Dot Detection", image)
+        ui.BrailleApp._set_preview(fake_app, "Original Image", image)
         gc.collect()
-        ui.BrailleApp._set_preview(fake_app, "Dot Detection", None)
+        ui.BrailleApp._set_preview(fake_app, "Original Image", None)
         gc.collect()
 
         assert label._label.cget("image") == ""
 
-        ui.BrailleApp._set_preview(fake_app, "Dot Detection", image)
+        ui.BrailleApp._set_preview(fake_app, "Original Image", image)
         gc.collect()
-        assert "Dot Detection" in fake_app._preview_images
+        assert "Original Image" in fake_app._preview_images
         assert label._label.cget("image") != ""
     finally:
         root.destroy()

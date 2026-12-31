@@ -460,7 +460,7 @@ def test_non_string_cells_do_not_crash(bad: object) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1-bit Hamming-distance orthographic correction (IEEE ablation toggle)
+# 1-bit Hamming-distance orthographic correction
 # ---------------------------------------------------------------------------
 
 
