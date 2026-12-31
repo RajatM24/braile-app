@@ -534,11 +534,10 @@ def generate_samples(output_dir: Path) -> None:
 
 
 def _run_ocr(path: Path, **kwargs: object):
-    """Run the real OCR pipeline with ``skip_tts=True``."""
+    """Run the real OCR pipeline."""
 
     dots, grid, translation, _wav = run_pipeline(
         path,
-        skip_tts=True,
         **kwargs,
     )
     return dots, grid, translation
@@ -555,7 +554,7 @@ def _format_result(result: object) -> str:
 def verify_samples(output_dir: Path) -> bool:
     """Run the mandatory real-pipeline verification gate on sample PNGs."""
 
-    print("\nVerification gate (real run_pipeline, skip_tts=True)")
+    print("\nVerification gate (real run_pipeline)")
     all_ok = True
     rows: list[tuple[str, str, str, str, str]] = []
 

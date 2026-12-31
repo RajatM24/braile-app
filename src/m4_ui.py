@@ -50,7 +50,6 @@ from src.contracts import (
     TranslationResult,
 )
 from src.m3_corrector import has_ngram_model, validate_correction_mode
-from src.m5_tts import play_wav
 from src.pipeline import run_pipeline_timed
 
 __all__ = ["BrailleApp", "launch_app", "main", "parse_args"]
@@ -350,7 +349,6 @@ class BrailleApp(ctk.CTk):
         self.last_results: (
             tuple[DotDetectionResult, GridResult, TranslationResult, Path | None] | None
         ) = None
-        self.last_wav: Path | None = None
         self._original_image: np.ndarray | None = None
         self._preview_images: dict[str, ctk.CTkImage] = {}
         self._busy = False
@@ -541,17 +539,6 @@ class BrailleApp(ctk.CTk):
         )
         self.consumer_recognize_button.pack(side="left", padx=(0, 8))
 
-        self.consumer_replay_button = ctk.CTkButton(
-            primary,
-            text="Audio (On Hold)",
-            width=200,
-            height=48,
-            command=self._replay_audio,
-            state="disabled",
-            font=ctk.CTkFont(size=15),
-        )
-        self.consumer_replay_button.pack(side="left", padx=(0, 8))
-
         secondary = ctk.CTkFrame(view, fg_color="transparent")
         secondary.pack(anchor="w", fill="x", pady=(0, 10))
 
@@ -675,15 +662,6 @@ class BrailleApp(ctk.CTk):
             command=self._recognize,
         )
         self.recognize_button.pack(side="left", padx=4)
-
-        self.replay_button = ctk.CTkButton(
-            controls,
-            text="Audio (On Hold)",
-            width=150,
-            command=self._replay_audio,
-            state="disabled",
-        )
-        self.replay_button.pack(side="left", padx=4)
 
         self.copy_button = ctk.CTkButton(
             controls,
@@ -1052,8 +1030,6 @@ class BrailleApp(ctk.CTk):
             button.configure(state=load_state)
         for button in (self.recognize_button, self.consumer_recognize_button):
             button.configure(state=recognize_state)
-        for button in (self.replay_button, self.consumer_replay_button):
-            button.configure(state="disabled")
         for button in (
             self.copy_button,
             self.save_text_button,
@@ -1144,7 +1120,6 @@ class BrailleApp(ctk.CTk):
 
     def _clear_results(self) -> None:
         self.last_results = None
-        self.last_wav = None
         self._last_timings = None
         self._recognized_text = ""
         self._has_output = False
@@ -1237,16 +1212,11 @@ class BrailleApp(ctk.CTk):
         image_path: Path,
         options: dict[str, object],
     ) -> None:
-        """Run OCR with the effective toggles off the Tk thread.
-
-        Audio is currently on hold, so ``skip_tts=True`` keeps the app fully
-        usable without a Piper voice model on disk.
-        """
+        """Run OCR with the effective toggles off the Tk thread."""
 
         try:
             results, timings = run_pipeline_timed(
                 image_path=image_path,
-                skip_tts=True,
                 **options,
             )
         except Exception as pipeline_exc:  # noqa: BLE001 - UI must stay alive
@@ -1258,8 +1228,6 @@ class BrailleApp(ctk.CTk):
             self._pipeline_finished,
             results,
             total_ms,
-            None,
-            "",
             timings,
         )
 
@@ -1312,24 +1280,17 @@ class BrailleApp(ctk.CTk):
             DotDetectionResult, GridResult, TranslationResult, Path | None
         ],
         total_ms: float,
-        wav_path: Path | None,
-        audio_warning: str,
         timings: dict[str, float] | None = None,
     ) -> None:
         self._set_busy(False)
         self.last_results = results
-        self.last_wav = wav_path
         dots_res, grid_res, text_res, _wav = results
 
         self._show_results(dots_res, grid_res, text_res, total_ms)
         self._set_stage_timings(timings)
 
-        if audio_warning:
-            self._show_warning(audio_warning)
-            self._set_status_for_modes("Done", "Done (audio unavailable)")
-        else:
-            self._show_warning("")
-            self._set_status_for_modes("Done", "Done")
+        self._show_warning("")
+        self._set_status_for_modes("Done", "Done")
 
         self._update_button_states()
 
@@ -1337,49 +1298,6 @@ class BrailleApp(ctk.CTk):
         self._set_busy(False)
         self._set_status_for_modes("Could not read page", f"Error: {exc}")
         self._show_warning(f"Processing failed: {exc}", error=True)
-        self._update_button_states()
-
-    def _replay_audio(self) -> None:
-        wav_path = self.last_wav
-        if (
-            self._busy
-            or wav_path is None
-            or not wav_path.is_file()
-            or wav_path.stat().st_size <= 0
-        ):
-            self._show_warning(
-                "Hindi audio is currently on hold. OCR results are shown below."
-            )
-            self._update_button_states()
-            return
-
-        self._show_warning("")
-        self._set_status("Playing audio...")
-        self._set_busy(True)
-        worker = threading.Thread(
-            target=self._play_worker,
-            args=(wav_path,),
-            daemon=True,
-        )
-        worker.start()
-
-    def _play_worker(self, wav_path: Path) -> None:
-        try:
-            play_wav(wav_path)
-        except Exception as exc:  # noqa: BLE001 - audio must never crash the app
-            self._dispatch(self._play_failed, exc)
-            return
-        self._dispatch(self._play_finished)
-
-    def _play_finished(self) -> None:
-        self._set_busy(False)
-        self._set_status("Done")
-        self._show_warning("")
-
-    def _play_failed(self, exc: Exception) -> None:
-        self._set_busy(False)
-        self._set_status(f"Error: {exc}")
-        self._show_warning(f"Could not play Hindi audio: {exc}", error=True)
         self._update_button_states()
 
     def _copy_text(self) -> None:

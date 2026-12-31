@@ -1,8 +1,5 @@
 from dataclasses import dataclass, field
-from pathlib import Path
 import numpy as np
-
-DEFAULT_MODEL_PATH = Path("models/hi_IN-pratham-medium.onnx")
 
 
 @dataclass

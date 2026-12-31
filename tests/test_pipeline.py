@@ -10,7 +10,6 @@ import pytest
 
 import src.pipeline as pipeline
 from src.contracts import (
-    DEFAULT_MODEL_PATH,
     DotDetectionResult,
     GridResult,
     TranslationResult,
@@ -33,54 +32,15 @@ def _write_blank_image(path: Path) -> Path:
     return path
 
 
-def _write_fake_model(tmp_path: Path) -> Path:
-    """A tiny placeholder standing in for the downloaded Piper ONNX model."""
-
-    model = tmp_path / "hi_IN-test.onnx"
-    model.write_bytes(b"not-a-real-onnx-model")
-    return model
-
-
-@pytest.fixture
-def fake_speak(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
-    """Replace the teammate TTS module with a fast, deterministic writer."""
-
-    calls: dict[str, object] = {}
-
-    def speak(
-        hindi_text: str,
-        output_wav: Path,
-        model_path: Path = DEFAULT_MODEL_PATH,
-    ) -> Path:
-        calls["hindi_text"] = hindi_text
-        calls["output_wav"] = Path(output_wav)
-        calls["model_path"] = Path(model_path)
-        Path(output_wav).parent.mkdir(parents=True, exist_ok=True)
-        Path(output_wav).write_bytes(b"RIFF....WAVE")
-        return Path(output_wav)
-
-    monkeypatch.setattr(pipeline, "speak_hindi", speak)
-    return calls
-
-
 # ---------------------------------------------------------------------------
 # run_pipeline contract
 # ---------------------------------------------------------------------------
 
 
-def test_run_pipeline_returns_exact_four_tuple(
-    tmp_path: Path,
-    fake_speak: dict[str, object],
-) -> None:
+def test_run_pipeline_returns_exact_four_tuple(tmp_path: Path) -> None:
     image_path = _write_blank_image(tmp_path / "page.png")
-    model_path = _write_fake_model(tmp_path)
-    output_wav = tmp_path / "nested" / "pipeline.wav"
 
-    result = pipeline.run_pipeline(
-        image_path,
-        output_wav=output_wav,
-        model_path=model_path,
-    )
+    result = pipeline.run_pipeline(image_path)
 
     assert isinstance(result, tuple)
     assert len(result) == 4
@@ -89,30 +49,18 @@ def test_run_pipeline_returns_exact_four_tuple(
     assert isinstance(dots, DotDetectionResult)
     assert isinstance(grid, GridResult)
     assert isinstance(text, TranslationResult)
-    assert isinstance(wav, Path)
-    assert wav == output_wav
-    assert output_wav.is_file()
-    assert fake_speak["hindi_text"] == text.hindi_text
+    assert wav is None
 
 
-def test_run_pipeline_accepts_string_paths(
-    tmp_path: Path,
-    fake_speak: dict[str, object],
-) -> None:
+def test_run_pipeline_accepts_string_paths(tmp_path: Path) -> None:
     image_path = _write_blank_image(tmp_path / "page.png")
-    model_path = _write_fake_model(tmp_path)
-    output_wav = tmp_path / "as-string.wav"
 
-    dots, grid, text, wav = pipeline.run_pipeline(
-        str(image_path),  # type: ignore[arg-type]
-        output_wav=str(output_wav),  # type: ignore[arg-type]
-        model_path=str(model_path),  # type: ignore[arg-type]
-    )
+    dots, grid, text, wav = pipeline.run_pipeline(str(image_path))
 
     assert isinstance(dots, DotDetectionResult)
     assert isinstance(grid, GridResult)
     assert isinstance(text, TranslationResult)
-    assert wav == output_wav
+    assert wav is None
 
 
 # ---------------------------------------------------------------------------
@@ -120,32 +68,22 @@ def test_run_pipeline_accepts_string_paths(
 # ---------------------------------------------------------------------------
 
 
-def test_run_pipeline_timed_returns_all_five_non_negative_floats(
-    tmp_path: Path,
-    fake_speak: dict[str, object],
-) -> None:
+def test_run_pipeline_timed_returns_all_four_non_negative_floats(tmp_path: Path) -> None:
     image_path = _write_blank_image(tmp_path / "page.png")
-    model_path = _write_fake_model(tmp_path)
-    output_wav = tmp_path / "timed.wav"
 
-    (results, timings) = pipeline.run_pipeline_timed(
-        image_path,
-        output_wav=output_wav,
-        model_path=model_path,
-    )
+    (results, timings) = pipeline.run_pipeline_timed(image_path)
 
     assert len(results) == 4
     assert set(timings) == {
         "m1_ms",
         "m2_ms",
         "m3_ms",
-        "m5_ms",
         "total_ms",
     }
     for name, value in timings.items():
         assert isinstance(value, float), f"{name} must be a float, got {type(value)}"
         assert value >= 0.0, f"{name} must be non-negative, got {value}"
-    assert timings["total_ms"] >= timings["m5_ms"]
+    assert timings["total_ms"] >= timings["m3_ms"]
 
 
 def test_run_pipeline_delegates_to_timed_helper(
@@ -153,43 +91,36 @@ def test_run_pipeline_delegates_to_timed_helper(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     image_path = _write_blank_image(tmp_path / "page.png")
-    model_path = _write_fake_model(tmp_path)
-    output_wav = tmp_path / "delegated.wav"
 
     dots = DotDetectionResult(
         dots=[], avg_radius=0.0, debug_image=np.zeros((2, 2, 3), dtype=np.uint8)
     )
     grid = GridResult(lines=[], annotated_image=np.zeros((2, 2, 3), dtype=np.uint8))
     text = TranslationResult(hindi_text="")
-    expected = (dots, grid, text, output_wav)
+    expected = (dots, grid, text, None)
     observed: dict[str, object] = {}
 
     def fake_timed(
         image_path: Path,
-        output_wav: Path = Path("tmp/output.wav"),
-        model_path: Path = DEFAULT_MODEL_PATH,
         use_dipole_pairing: bool = True,
         use_physical_lattice: bool = True,
         enable_correction: bool = True,
-        skip_tts: bool = False,
         language: str = "hi",
     ) -> tuple[
-        tuple[DotDetectionResult, GridResult, TranslationResult, Path],
+        tuple[DotDetectionResult, GridResult, TranslationResult, Path | None],
         dict[str, float],
     ]:
-        observed["args"] = (Path(image_path), Path(output_wav), Path(model_path))
+        observed["args"] = (Path(image_path),)
         observed["flags"] = (
             use_dipole_pairing,
             use_physical_lattice,
             enable_correction,
-            skip_tts,
         )
         observed["language"] = language
         return expected, {
             "m1_ms": 1.0,
             "m2_ms": 2.0,
             "m3_ms": 3.0,
-            "m5_ms": 4.0,
             "total_ms": 10.0,
         }
 
@@ -197,18 +128,15 @@ def test_run_pipeline_delegates_to_timed_helper(
 
     result = pipeline.run_pipeline(
         image_path,
-        output_wav=output_wav,
-        model_path=model_path,
         use_dipole_pairing=False,
         use_physical_lattice=False,
         enable_correction=False,
-        skip_tts=True,
         language="en",
     )
 
     assert result is expected
-    assert observed["args"] == (image_path, output_wav, model_path)
-    assert observed["flags"] == (False, False, False, True)
+    assert observed["args"] == (image_path,)
+    assert observed["flags"] == (False, False, False)
     assert observed["language"] == "en"
 
 
@@ -217,112 +145,14 @@ def test_run_pipeline_delegates_to_timed_helper(
 # ---------------------------------------------------------------------------
 
 
-def test_missing_image_raises_file_not_found(
-    tmp_path: Path,
-    fake_speak: dict[str, object],
-) -> None:
-    model_path = _write_fake_model(tmp_path)
+def test_missing_image_raises_file_not_found(tmp_path: Path) -> None:
     missing_image = tmp_path / "does-not-exist.png"
 
     with pytest.raises(FileNotFoundError, match="Braille image"):
-        pipeline.run_pipeline(
-            missing_image,
-            output_wav=tmp_path / "out.wav",
-            model_path=model_path,
-        )
+        pipeline.run_pipeline(missing_image)
 
     with pytest.raises(FileNotFoundError, match="Braille image"):
-        pipeline.run_pipeline_timed(
-            missing_image,
-            output_wav=tmp_path / "out.wav",
-            model_path=model_path,
-        )
-
-
-def test_missing_model_skips_tts_instead_of_raising(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    image_path = _write_blank_image(tmp_path / "page.png")
-    missing_model = tmp_path / "missing-voice.onnx"
-
-    def explode(*_args: object, **_kwargs: object) -> Path:
-        raise AssertionError("speak_hindi must not run when the model is missing")
-
-    monkeypatch.setattr(pipeline, "speak_hindi", explode)
-
-    result = pipeline.run_pipeline(
-        image_path,
-        output_wav=tmp_path / "out.wav",
-        model_path=missing_model,
-    )
-    assert len(result) == 4
-    assert result[3] is None
-
-    (results, timings) = pipeline.run_pipeline_timed(
-        image_path,
-        output_wav=tmp_path / "timed.wav",
-        model_path=missing_model,
-    )
-    assert results[3] is None
-    assert timings["m5_ms"] == 0.0
-
-
-def test_output_directory_is_created_before_tts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    image_path = _write_blank_image(tmp_path / "page.png")
-    model_path = _write_fake_model(tmp_path)
-    output_wav = tmp_path / "deeply" / "nested" / "audio.wav"
-    observed: dict[str, object] = {}
-
-    def speak(
-        hindi_text: str,
-        output_wav: Path,
-        model_path: Path = DEFAULT_MODEL_PATH,
-    ) -> Path:
-        parent = Path(output_wav).parent
-        observed["parent_existed"] = parent.is_dir()
-        observed["parent"] = parent
-        Path(output_wav).write_bytes(b"RIFF")
-        return Path(output_wav)
-
-    monkeypatch.setattr(pipeline, "speak_hindi", speak)
-
-    _, _, _, wav = pipeline.run_pipeline(
-        image_path,
-        output_wav=output_wav,
-        model_path=model_path,
-    )
-
-    assert observed["parent_existed"] is True
-    assert observed["parent"] == output_wav.parent
-    assert wav == output_wav
-    assert output_wav.is_file()
-
-
-def test_tts_failure_raises_readable_runtime_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    image_path = _write_blank_image(tmp_path / "page.png")
-    model_path = _write_fake_model(tmp_path)
-
-    def explode(*_args: object, **_kwargs: object) -> Path:
-        raise RuntimeError("synthesizer exploded")
-
-    monkeypatch.setattr(pipeline, "speak_hindi", explode)
-
-    with pytest.raises(RuntimeError, match="Hindi speech synthesis failed") as info:
-        pipeline.run_pipeline(
-            image_path,
-            output_wav=tmp_path / "out.wav",
-            model_path=model_path,
-        )
-
-    assert isinstance(info.value.__cause__, RuntimeError)
-    assert "synthesizer exploded" in str(info.value.__cause__)
+        pipeline.run_pipeline_timed(missing_image)
 
 
 # ---------------------------------------------------------------------------
@@ -335,8 +165,6 @@ def test_run_pipeline_wires_stages_in_contract_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     image_path = _write_blank_image(tmp_path / "page.png")
-    model_path = _write_fake_model(tmp_path)
-    output_wav = tmp_path / "wired.wav"
 
     dots = DotDetectionResult(
         dots=[], avg_radius=0.0, debug_image=np.zeros((4, 4, 3), dtype=np.uint8)
@@ -368,33 +196,19 @@ def test_run_pipeline_wires_stages_in_contract_order(
         calls.append(("m3", grid_result, enable_correction, language))
         return text
 
-    def fake_speak(
-        hindi_text: str,
-        wav_path: Path,
-        model: Path = DEFAULT_MODEL_PATH,
-    ) -> Path:
-        calls.append(("m5", hindi_text, Path(wav_path), Path(model)))
-        Path(wav_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(wav_path).write_bytes(b"RIFF")
-        return Path(wav_path)
-
     monkeypatch.setattr(pipeline, "detect_dots", fake_detect_dots)
     monkeypatch.setattr(pipeline, "dots_to_cells", fake_dots_to_cells)
     monkeypatch.setattr(pipeline, "bits_to_hindi", fake_bits_to_hindi)
-    monkeypatch.setattr(pipeline, "speak_hindi", fake_speak)
 
     result = pipeline.run_pipeline(
         image_path,
-        output_wav=output_wav,
-        model_path=model_path,
         use_dipole_pairing=False,
         use_physical_lattice=False,
         enable_correction=False,
-        skip_tts=False,
         language="ru",
     )
 
-    assert [call[0] for call in calls] == ["m1", "m2", "m3", "m5"]
+    assert [call[0] for call in calls] == ["m1", "m2", "m3"]
     assert calls[0][1] == image_path
     assert calls[0][2] is False
     assert calls[1][1] is dots
@@ -402,14 +216,11 @@ def test_run_pipeline_wires_stages_in_contract_order(
     assert calls[2][1] is grid
     assert calls[2][2] is False
     assert calls[2][3] == "ru"
-    assert calls[3][1] == "क"
-    assert calls[3][2] == output_wav
-    assert calls[3][3] == model_path
 
     assert result[0] is dots
     assert result[1] is grid
     assert result[2] is text
-    assert result[3] == output_wav
+    assert result[3] is None
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +370,6 @@ _KOYAL = [_cell(1, 3), _cell(1, 3, 5), _cell(1, 3, 4, 5, 6), _cell(1, 2, 3)]
 )
 def test_pipeline_decodes_synthetic_embossed_pages(
     tmp_path: Path,
-    fake_speak: dict[str, object],
     page: list[list[str]],
     expected_text: str,
     render_options: dict[str, object],
@@ -567,56 +377,38 @@ def test_pipeline_decodes_synthetic_embossed_pages(
     image_path = _render_braille_page(
         tmp_path / "embossed.png", page, **render_options
     )
-    model_path = _write_fake_model(tmp_path)
-    output_wav = tmp_path / "embossed.wav"
 
-    dots, grid, text, wav = pipeline.run_pipeline(
-        image_path,
-        output_wav=output_wav,
-        model_path=model_path,
-    )
+    dots, grid, text, wav = pipeline.run_pipeline(image_path)
 
     assert dots.dots
     assert grid.lines == page
     assert text.hindi_text == expected_text
     assert text.unknown_cells == []
-    assert wav == output_wav and output_wav.is_file()
-    assert fake_speak["hindi_text"] == expected_text
+    assert wav is None
 
 
-def test_pipeline_recovers_one_bit_shadow_dropped_cell(
-    tmp_path: Path,
-    fake_speak: dict[str, object],
-) -> None:
+def test_pipeline_recovers_one_bit_shadow_dropped_cell(tmp_path: Path) -> None:
     # क (dots 1+3) loses dot 1, so its cell becomes the bare candrabindu ⠄.
     page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
     image_path = _render_braille_page(
         tmp_path / "shadow-drop.png", page, drop=(_MARGIN, _MARGIN)
     )
-    model_path = _write_fake_model(tmp_path)
 
-    dots, grid, text, _ = pipeline.run_pipeline(
-        image_path,
-        output_wav=tmp_path / "shadow-drop.wav",
-        model_path=model_path,
-    )
+    dots, grid, text, wav = pipeline.run_pipeline(image_path)
 
     assert grid.lines == [[_cell(3), _cell(1, 3, 4), _cell(1, 2, 3)]]
     assert text.hindi_text == "कमल"
     assert text.unknown_cells == []
+    assert wav is None
 
     # The ablation path must decode the corrupted cell literally.
     baseline = pipeline.bits_to_hindi(grid, enable_correction=False)
     assert baseline.hindi_text == "ँमल"
 
 
-def test_pipeline_baseline_toggles_decode_clean_page(
-    tmp_path: Path,
-    fake_speak: dict[str, object],
-) -> None:
+def test_pipeline_baseline_toggles_decode_clean_page(tmp_path: Path) -> None:
     page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
     image_path = _render_braille_page(tmp_path / "baseline.png", page)
-    model_path = _write_fake_model(tmp_path)
 
     detection = pipeline.detect_dots(image_path, use_dipole_pairing=False)
     grid = pipeline.dots_to_cells(detection, use_physical_lattice=False)
@@ -645,13 +437,7 @@ def test_pipeline_decodes_english_grade1_page(tmp_path: Path) -> None:
     ]
     image_path = _render_braille_page(tmp_path / "english.png", page)
 
-    dots, grid, text, wav = pipeline.run_pipeline(
-        image_path,
-        output_wav=tmp_path / "english.wav",
-        model_path=tmp_path / "missing-voice.onnx",
-        skip_tts=True,
-        language="en",
-    )
+    dots, grid, text, wav = pipeline.run_pipeline(image_path, language="en")
 
     assert dots.dots
     assert grid.lines == page
@@ -674,13 +460,7 @@ def test_pipeline_decodes_russian_grade1_page(tmp_path: Path) -> None:
     ]
     image_path = _render_braille_page(tmp_path / "russian.png", page)
 
-    dots, grid, text, wav = pipeline.run_pipeline(
-        image_path,
-        output_wav=tmp_path / "russian.wav",
-        model_path=tmp_path / "missing-voice.onnx",
-        skip_tts=True,
-        language="ru",
-    )
+    dots, grid, text, wav = pipeline.run_pipeline(image_path, language="ru")
 
     assert dots.dots
     assert grid.lines == page
@@ -693,16 +473,11 @@ def test_pipeline_decodes_english_numbers(tmp_path: Path) -> None:
     page = [[_cell(3, 4, 5, 6), _cell(1), _cell(1, 2), _cell(1, 4)]]
     image_path = _render_braille_page(tmp_path / "numbers.png", page)
 
-    _, grid, text, _ = pipeline.run_pipeline(
-        image_path,
-        output_wav=tmp_path / "numbers.wav",
-        model_path=tmp_path / "missing-voice.onnx",
-        skip_tts=True,
-        language="en",
-    )
+    _, grid, text, wav = pipeline.run_pipeline(image_path, language="en")
 
     assert grid.lines == page
     assert text.hindi_text == "123"
+    assert wav is None
 
 
 def test_pipeline_bits_to_hindi_accepts_custom_table() -> None:
@@ -725,86 +500,7 @@ def test_pipeline_rejects_unsupported_language(tmp_path: Path) -> None:
     image_path = _render_braille_page(tmp_path / "bad-language.png", page)
 
     with pytest.raises(ValueError, match="Unsupported language"):
-        pipeline.run_pipeline(
-            image_path,
-            output_wav=tmp_path / "bad-language.wav",
-            model_path=tmp_path / "missing-voice.onnx",
-            skip_tts=True,
-            language="fr",
-        )
-
-
-# ---------------------------------------------------------------------------
-# OCR-only mode (audio on hold)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "flags",
-    [
-        {
-            "use_dipole_pairing": True,
-            "use_physical_lattice": True,
-            "enable_correction": True,
-        },
-        {
-            "use_dipole_pairing": False,
-            "use_physical_lattice": False,
-            "enable_correction": False,
-        },
-    ],
-)
-def test_run_pipeline_skip_tts_succeeds_for_both_algorithm_modes(
-    tmp_path: Path,
-    flags: dict[str, bool],
-) -> None:
-    page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
-    image_path = _render_braille_page(tmp_path / "skip-tts.png", page)
-    output_wav = tmp_path / "skip-tts.wav"
-    missing_model = tmp_path / "missing-voice.onnx"
-
-    result = pipeline.run_pipeline(
-        image_path,
-        output_wav=output_wav,
-        model_path=missing_model,
-        skip_tts=True,
-        **flags,
-    )
-
-    dots, grid, text, wav = result
-    assert isinstance(dots, DotDetectionResult)
-    assert isinstance(grid, GridResult)
-    assert isinstance(text, TranslationResult)
-    assert wav is None
-    assert not output_wav.exists()
-    assert grid.lines == page
-    assert text.hindi_text == "कमल"
-    assert text.unknown_cells == []
-
-
-def test_skip_tts_never_calls_speech_even_with_model(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
-    image_path = _render_braille_page(tmp_path / "skip-model.png", page)
-    model_path = _write_fake_model(tmp_path)
-
-    def explode(*_args: object, **_kwargs: object) -> Path:
-        raise AssertionError("speak_hindi must not run when skip_tts=True")
-
-    monkeypatch.setattr(pipeline, "speak_hindi", explode)
-
-    (results, timings) = pipeline.run_pipeline_timed(
-        image_path,
-        output_wav=tmp_path / "skip-model.wav",
-        model_path=model_path,
-        skip_tts=True,
-    )
-
-    assert results[3] is None
-    assert timings["m5_ms"] == 0.0
-
+        pipeline.run_pipeline(image_path, language="fr")
 
 
 # ---------------------------------------------------------------------------
@@ -831,20 +527,8 @@ def test_correction_mode_is_forwarded_to_m3(
     monkeypatch.setattr(pipeline, "bits_to_hindi", fake_bits_to_hindi)
 
     pipeline.run_ocr_timed(image_path, correction_mode="rules")
-    pipeline.run_pipeline_timed(
-        image_path,
-        output_wav=tmp_path / "out.wav",
-        model_path=tmp_path / "missing.onnx",
-        skip_tts=True,
-        correction_mode="safe",
-    )
-    pipeline.run_pipeline(
-        image_path,
-        output_wav=tmp_path / "out.wav",
-        model_path=tmp_path / "missing.onnx",
-        skip_tts=True,
-        correction_mode="safe",
-    )
+    pipeline.run_pipeline_timed(image_path, correction_mode="safe")
+    pipeline.run_pipeline(image_path, correction_mode="safe")
 
     assert observed == ["rules", "safe", "safe"]
 
