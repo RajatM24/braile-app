@@ -150,7 +150,7 @@ Never commit `.venv/`, caches, model binaries, or `tmp/` artifacts.
 ## 5. Tests and Commit Gate
 
 - Keep comprehensive `pytest` tests in the matching `tests/test_*.py` file.
-- Current full-suite baseline: **313 passed**.
+- Current full-suite baseline: **317+ passed**.
 
 Before committing, run tests inside `.venv`:
 
@@ -183,7 +183,9 @@ UI tests must stay headless: never call `app.mainloop()` inside pytest, and skip
 
 ### Launch and state
 
-- `python -m src.m4_ui` launches the Consumer desktop application (the only UI view).
+- `python -m src.m4_ui` launches the Consumer desktop application (default view).
+- `python -m src.m4_ui --mode showcase` (or `--showcase`) launches the Showcase View.
+- Both views share one state; `Ctrl+Shift+R` (or the top-bar `Research View` / `Simple View` button) toggles views live while preserving the loaded image, results, language, output font size, and theme.
 - `src/m4_ui.py` orchestrates `run_pipeline_timed(...)` on a daemon worker thread and marshals widget updates with `after(0, ...)`; it must not duplicate OCR logic.
 - UI code must handle missing/unreadable images gracefully without crashing.
 - Top bar provides `A-` / `A+` output font controls (12–36 px, step 2, default 24) and a Light/Dark theme toggle (initial appearance `System`).
@@ -195,6 +197,14 @@ UI tests must stay headless: never call `app.mainloop()` inside pytest, and skip
 - Detection stages always use the optimal settings: highlight/shadow dipole pairing and the physical-pitch lattice are always enabled, with no ablation controls.
 - `Auto-fix uncertain dots` ON maps to `enable_correction=True`; OFF maps to `enable_correction=False`. Correction is always conservative Level 1A and no mode selector is exposed.
 
+### Showcase (IEEE) View
+
+- Actions: `Load Braille Image`, `Recognize Text`, `Copy Text`, `Save Text (.txt)`, and `Save Overlay (.png)` (enabled when a result exists and the active tab is `Dot Detection` or `6-Bit Grid`).
+- Overlay/preview tabs: `Original Image`, `Dot Detection`, and `6-Bit Grid`; right panel also shows `Recognized Output`, `Reconstructed 6-bit Cells`, and `Unknown cells` count/preview.
+- Read-only algorithm notes confirm Dipole Pairing (m1), Physical Lattice (m2), and Level 1A N-gram + Marathi Lexicon Repair (m3) are always active.
+- `Auto-fix uncertain dots` switch maps to `enable_correction`; no ablation checkboxes or correction-mode selector.
+- Status bar shows dot/cell counts, total runtime, and stage timings (`m1`, `m2`, `m3` in ms).
+
 ### Keyboard shortcuts
 
 | Shortcut | Action |
@@ -203,6 +213,7 @@ UI tests must stay headless: never call `app.mainloop()` inside pytest, and skip
 | `Ctrl+Return` | Recognize page |
 | `Ctrl+Shift+C` | Copy recognized text |
 | `Ctrl+S` | Save recognized text (`.txt`) |
+| `Ctrl+Shift+R` | Toggle Consumer / Showcase view live |
 
 ## 8. Portability and Git
 

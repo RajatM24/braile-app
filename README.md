@@ -31,9 +31,18 @@ uv run python scripts/generate_samples.py --verify
 
 Correction is always conservative Level 1A when `enable_correction=True`; there is no correction-mode selector.
 
+## Desktop UI
+
+The app provides two views over shared state:
+
+- **Consumer View** (default, `python -m src.m4_ui`): clean, low-vision-friendly layout with large buttons, simple preview, and accessibility controls.
+- **Showcase View** (`python -m src.m4_ui --mode showcase`): full IEEE research layout with overlay tabs (Original Image / Dot Detection / 6-Bit Grid), stage timings, reconstructed cells, unknown-cell details, and a Save Overlay (.png) button.
+
+Toggle between views live with `Ctrl+Shift+R` or the top-bar button without losing the loaded image, results, language, font size, or theme.
+
 ## Verified Baseline
 
-- Current test suite: **313 passed** (`python -m pytest -q`).
+- Current test suite: **317+ passed** (`python -m pytest -q`).
 - WhatsApp 5-photo Marathi benchmark: mean CER **0.0432** (`dots=1223`, `unknown=5`).
 - BrailleDoc 14-photo benchmark: `dots=14081`, `unknown=71`.
 - Core features retained: m1 dipole pairing, deskew, and border filtering (`_hough_candidates` is the zero-candidate fallback); m2 bilinear `_PageWarp` unwarp and physical-pitch lattice; m3 rub-out (`111111`) stripping and Level 1A N-gram tie-breaking. The Marathi lexicon and `_repair_marathi_token*` path are required: without them mean CER degrades **0.0432 -> 0.0583**.
