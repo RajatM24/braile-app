@@ -79,14 +79,12 @@ and applies a repair only when exactly one candidate is both valid and
 grammatical.  Ambiguous repairs are never guessed: the original cell stays in
 ``unknown_cells``.  Clean text decodes identically with the flag on or off.
 
-``correction_mode`` selects ``"rules"`` (historical deterministic repair) or
-``"safe"`` (Level 1A, default: N-gram context tie-breaking for unknown cells
-only).  In Safe mode, Marathi additionally uses an optional exact-language
-word-frequency lexicon for bounded single-cell, single-bit valid-token repair
-when the replacement is unambiguous and supported by the fresh post-candidate
-decode (and by the Marathi N-gram model when installed).  N-gram tables and
-lexicons are looked up strictly per active language through
-:mod:`src.m3_corrector`.
+Level 1A correction uses N-gram context tie-breaking for unknown cells only.
+For Marathi, an optional exact-language word-frequency lexicon additionally
+enables bounded single-cell, single-bit valid-token repair when the replacement
+is unambiguous and supported by the fresh post-candidate decode (and by the
+Marathi N-gram model when installed).  N-gram tables and lexicons are looked
+up strictly per active language through :mod:`src.m3_corrector`.
 """
 
 import math
@@ -94,7 +92,6 @@ from pathlib import Path
 
 from src.contracts import GridResult, TranslationResult
 from src.m3_corrector import (
-    DEFAULT_CORRECTION_MODE,
     MIN_MARGIN,
     NgramModel,
     correct_unknown_cell,
@@ -102,7 +99,6 @@ from src.m3_corrector import (
     get_ngram_model,
     hamming_neighbours,
     score_sequence,
-    validate_correction_mode,
 )
 
 
@@ -672,7 +668,6 @@ class _LineDecoder:
         "_enable_correction",
         "_corrected_indices",
         "_language",
-        "_correction_mode",
         "_model",
         "_lexicon",
         "_line_index",
@@ -691,7 +686,6 @@ class _LineDecoder:
         enable_correction: bool = True,
         *,
         language: str = "hi",
-        correction_mode: str = DEFAULT_CORRECTION_MODE,
         model: NgramModel | None = None,
         lexicon: dict[str, int] | None = None,
         line_index: int = 0,
@@ -701,7 +695,6 @@ class _LineDecoder:
         self._enable_correction = enable_correction
         self._corrected_indices: set[int] = set()
         self._language = language
-        self._correction_mode = validate_correction_mode(correction_mode)
         self._model = (
             model
             if (model is not None and getattr(model, "language", None) == language)
@@ -881,7 +874,6 @@ class _LineDecoder:
             [],
             enable_correction=False,
             language=self._language,
-            correction_mode="rules",
         )
         preview.after_consonant = self.after_consonant
         preview.pending_virama = self.pending_virama
@@ -972,7 +964,6 @@ class _LineDecoder:
             cell,
             language=self._language,
             valid_cells=self._valid_cells,
-            mode=self._correction_mode,
             model=self._model,
             candidate_texts=candidate_texts,
             rules_candidate=rules_candidate,
@@ -1019,7 +1010,6 @@ class _LineDecoder:
             unknown,
             enable_correction=False,
             language=self._language,
-            correction_mode="rules",
             line_index=1,
         )
         return decoder.decode(cells), decoder, unknown
@@ -1228,7 +1218,6 @@ class _LineDecoder:
         if (
             self._language == "mr"
             and self._enable_correction
-            and self._correction_mode == "safe"
             and self._lexicon
         ):
             items = self._repair_marathi_tokens(items)
@@ -1436,7 +1425,6 @@ class _AlphabeticLineDecoder:
         "_punctuation",
         "_valid_cells",
         "_language",
-        "_correction_mode",
         "_model",
         "numeric",
         "capitalize_next",
@@ -1450,7 +1438,6 @@ class _AlphabeticLineDecoder:
         punctuation: dict[str, str],
         *,
         language: str = "en",
-        correction_mode: str = DEFAULT_CORRECTION_MODE,
         model: NgramModel | None = None,
     ) -> None:
         self._out: list[str] = []
@@ -1461,7 +1448,6 @@ class _AlphabeticLineDecoder:
         self._punctuation = punctuation
         self._valid_cells = frozenset({*letters, *punctuation})
         self._language = language
-        self._correction_mode = validate_correction_mode(correction_mode)
         self._model = (
             model
             if (model is not None and getattr(model, "language", None) == language)
@@ -1492,7 +1478,6 @@ class _AlphabeticLineDecoder:
             self._letters,
             self._punctuation,
             language=self._language,
-            correction_mode="rules",
         )
         preview.numeric = self.numeric
         preview.capitalize_next = self.capitalize_next
@@ -1507,7 +1492,7 @@ class _AlphabeticLineDecoder:
         index: int,
         cell: str,
     ) -> bool:
-        """Try a 1-bit repair for an unknown cell under the active mode."""
+        """Try a 1-bit repair for an unknown cell."""
 
         if not self._enable_correction or index in self._corrected_indices:
             return False
@@ -1526,7 +1511,6 @@ class _AlphabeticLineDecoder:
             cell,
             language=self._language,
             valid_cells=self._valid_cells,
-            mode=self._correction_mode,
             model=self._model,
             candidate_texts=candidate_texts,
             rules_candidate=rules_candidate,
@@ -1703,7 +1687,6 @@ def bits_to_hindi(
     enable_correction: bool = True,
     language: str = "hi",
     custom_table: dict[str, str] | None = None,
-    correction_mode: str = DEFAULT_CORRECTION_MODE,
     model_dir: Path | None = None,
 ) -> TranslationResult:
     """Convert 6-bit Braille cell lines into UTF-8 text.
@@ -1722,8 +1705,6 @@ def bits_to_hindi(
         custom_table: Optional ``{6-bit cell: text}`` mapping.  When given it
             overrides the built-in table for ``language``, decodes cells
             literally and never consults built-in N-gram models.
-        correction_mode: ``"rules"`` or ``"safe"`` (Level 1A, default).
-            Invalid values raise :class:`ValueError`.
         model_dir: Optional override for the directory containing
             ``ngram_<language>.json.gz`` tables (defaults to ``src/data``).
 
@@ -1732,7 +1713,6 @@ def bits_to_hindi(
         for the selected language.
     """
 
-    mode = validate_correction_mode(correction_mode)
     code = _normalise_language(language)
     table = (
         _prepare_custom_table(custom_table)
@@ -1741,13 +1721,13 @@ def bits_to_hindi(
     )
 
     model: NgramModel | None = None
-    if enable_correction and table is None and mode == "safe":
+    if enable_correction and table is None:
         # Strictly keyed to the exact active language; never falls back to
         # another language's table.
         model = get_ngram_model(code, model_dir)
 
     lexicon: dict[str, int] | None = None
-    if enable_correction and table is None and code == "mr" and mode == "safe":
+    if enable_correction and table is None and code == "mr":
         # Exact-language token lexicon only; absence simply disables the
         # Safe-mode bounded valid-token repair path.
         lexicon = get_lexicon(code, model_dir)
@@ -1766,7 +1746,6 @@ def bits_to_hindi(
                 unknown,
                 enable_correction,
                 language=code,
-                correction_mode=mode,
                 model=model,
                 lexicon=lexicon,
                 line_index=line_index,
@@ -1778,7 +1757,6 @@ def bits_to_hindi(
                 ENGLISH_LETTERS,
                 ALPHABETIC_PUNCTUATION,
                 language="en",
-                correction_mode=mode,
                 model=model,
             )
         else:
@@ -1788,7 +1766,6 @@ def bits_to_hindi(
                 RUSSIAN_LETTERS,
                 ALPHABETIC_PUNCTUATION,
                 language="ru",
-                correction_mode=mode,
                 model=model,
             )
         decoded_lines.append(decoder.decode(line or []))

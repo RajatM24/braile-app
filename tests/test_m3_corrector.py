@@ -116,11 +116,10 @@ def test_missing_or_corrupt_model_falls_back_to_rules(tmp_path: Path) -> None:
 
     result = bits_to_hindi(
         _grid([K, UNKNOWN, L]),
-        correction_mode="safe",
         model_dir=tmp_path,
     )
-    # Without a usable model Level 1A behaves exactly like "rules": the
-    # ambiguous cell remains unknown.
+    # Without a usable model there is no N-gram evidence for an ambiguous cell,
+    # so it remains unknown.
     assert result.hindi_text == "कल"
     assert result.unknown_cells == [UNKNOWN]
 
@@ -187,19 +186,10 @@ def test_safe_breaks_multi_neighbour_tie_with_context(tmp_path: Path) -> None:
 
     repaired = bits_to_hindi(
         _grid([K, UNKNOWN, L]),
-        correction_mode="safe",
         model_dir=tmp_path,
     )
     assert repaired.hindi_text == "कफल"
     assert repaired.unknown_cells == []
-
-    rules = bits_to_hindi(
-        _grid([K, UNKNOWN, L]),
-        correction_mode="rules",
-        model_dir=tmp_path,
-    )
-    assert rules.hindi_text == "कल"
-    assert rules.unknown_cells == [UNKNOWN]
 
 
 def test_safe_leaves_unknown_when_margin_not_met(tmp_path: Path) -> None:
@@ -208,7 +198,6 @@ def test_safe_leaves_unknown_when_margin_not_met(tmp_path: Path) -> None:
 
     result = bits_to_hindi(
         _grid([K, UNKNOWN, L]),
-        correction_mode="safe",
         model_dir=tmp_path,
     )
     assert result.hindi_text == "कल"
@@ -220,28 +209,21 @@ def test_safe_never_alters_already_valid_rare_word(tmp_path: Path) -> None:
 
     result = bits_to_hindi(
         _grid([JH, TT]),
-        correction_mode="safe",
         model_dir=tmp_path,
     )
     assert result.hindi_text == "झट"
     assert result.unknown_cells == []
 
 
-def test_safe_without_model_matches_rules(tmp_path: Path) -> None:
-    # Reproduces the existing unique-repair case (bare candrabindu -> क).
+def test_without_model_repairs_unique_candidate(tmp_path: Path) -> None:
+    # Reproduces the unique-repair case (bare candrabindu -> क).
     broken = [cell(3), cell(1, 3, 4), cell(1, 2, 3)]
-    safe = bits_to_hindi(
+    result = bits_to_hindi(
         _grid(broken),
-        correction_mode="safe",
         model_dir=tmp_path,
     )
-    rules = bits_to_hindi(
-        _grid(broken),
-        correction_mode="rules",
-        model_dir=tmp_path,
-    )
-    assert safe.hindi_text == rules.hindi_text == "कमल"
-    assert safe.unknown_cells == rules.unknown_cells == []
+    assert result.hindi_text == "कमल"
+    assert result.unknown_cells == []
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +255,6 @@ def test_mr_falls_back_to_marathi_rules_and_never_touches_hi(
     result = bits_to_hindi(
         _grid([K, UNKNOWN, L]),
         language="mr",
-        correction_mode="safe",
         model_dir=tmp_path,
     )
 
@@ -292,19 +273,16 @@ def test_switching_hi_mr_hi_uses_each_language_model_without_cache_bleed(
     hi_first = bits_to_hindi(
         _grid([K, UNKNOWN, L]),
         language="hi",
-        correction_mode="safe",
         model_dir=tmp_path,
     )
     mr = bits_to_hindi(
         _grid([K, UNKNOWN, L]),
         language="mr",
-        correction_mode="safe",
         model_dir=tmp_path,
     )
     hi_second = bits_to_hindi(
         _grid([K, UNKNOWN, L]),
         language="hi",
-        correction_mode="safe",
         model_dir=tmp_path,
     )
 
@@ -335,32 +313,7 @@ def test_custom_table_bypasses_builtin_ngram_models(
         _grid([K, UNKNOWN, L]),
         language="hi",
         custom_table=table,
-        correction_mode="safe",
         model_dir=tmp_path,
     )
     assert result.hindi_text == "KXL"
     assert result.unknown_cells == []
-
-
-@pytest.mark.parametrize("mode", ["full", "aggressive"])
-def test_invalid_correction_mode_raises_value_error(mode: str) -> None:
-    with pytest.raises(ValueError, match="Unsupported correction mode"):
-        corrector.validate_correction_mode(mode)
-
-    with pytest.raises(ValueError, match="Unsupported correction mode"):
-        bits_to_hindi(_grid([K]), correction_mode=mode)
-
-    with pytest.raises(ValueError, match="Unsupported correction mode"):
-        bits_to_hindi(
-            _grid([K]),
-            enable_correction=False,
-            correction_mode=mode,
-        )
-
-
-def test_correction_modes_are_limited_to_rules_and_safe() -> None:
-    assert corrector.CORRECTION_MODES == ("rules", "safe")
-    assert corrector.SUPPORTED_CORRECTION_MODES == ("rules", "safe")
-    assert corrector.DEFAULT_CORRECTION_MODE == "safe"
-    assert not hasattr(corrector, "FULL_MARGIN")
-    assert not hasattr(corrector, "correct_valid_cell")

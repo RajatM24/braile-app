@@ -15,7 +15,6 @@ future CLI can share exactly the same processing path.
 
 from __future__ import annotations
 
-import inspect
 import time
 from pathlib import Path
 
@@ -26,7 +25,6 @@ from src.contracts import (
 )
 from src.m1_dot_detect import detect_dots
 from src.m2_grid_cells import dots_to_cells
-from src.m3_corrector import DEFAULT_CORRECTION_MODE
 from src.m3_hindi_mapper import bits_to_hindi
 
 __all__ = [
@@ -35,9 +33,7 @@ __all__ = [
     "run_pipeline_timed",
 ]
 
-PipelineResult = tuple[
-    DotDetectionResult, GridResult, TranslationResult, Path | None
-]
+PipelineResult = tuple[DotDetectionResult, GridResult, TranslationResult]
 TimingDict = dict[str, float]
 
 
@@ -65,42 +61,11 @@ def _elapsed_ms(started_at: float) -> float:
     return float((time.perf_counter() - started_at) * 1000.0)
 
 
-def _accepts_correction_mode(func: object) -> bool:
-    """Whether *func* can receive a ``correction_mode=`` keyword."""
-
-    try:
-        signature = inspect.signature(func)
-    except (TypeError, ValueError):  # pragma: no cover - builtins etc.
-        return False
-    for parameter in signature.parameters.values():
-        if parameter.name == "correction_mode":
-            return True
-        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
-            return True
-    return False
-
-
-def _correction_kwargs(func: object, correction_mode: str) -> dict[str, str]:
-    """Forward ``correction_mode`` while staying compatible with old fakes.
-
-    Older test doubles may not accept the new keyword.  For the default mode,
-    omitting it is behaviourally identical; non-default modes are always
-    forwarded so invalid values still raise from the real decoder.
-    """
-
-    if correction_mode != DEFAULT_CORRECTION_MODE or _accepts_correction_mode(func):
-        return {"correction_mode": correction_mode}
-    return {}
-
-
 def run_ocr_timed(
     image_path: Path,
     *,
-    use_dipole_pairing: bool = True,
-    use_physical_lattice: bool = True,
     enable_correction: bool = True,
     language: str = "hi",
-    correction_mode: str = DEFAULT_CORRECTION_MODE,
 ) -> tuple[
     tuple[DotDetectionResult, GridResult, TranslationResult],
     TimingDict,
@@ -114,10 +79,6 @@ def run_ocr_timed(
 
     Args:
         image_path: Photo or scan of an embossed Braille page.
-        use_dipole_pairing: Forwarded to
-            :func:`src.m1_dot_detect.detect_dots`.
-        use_physical_lattice: Forwarded to
-            :func:`src.m2_grid_cells.dots_to_cells`.
         enable_correction: Forwarded to
             :func:`src.m3_hindi_mapper.bits_to_hindi`.
         language: Braille language table forwarded to
@@ -134,13 +95,11 @@ def run_ocr_timed(
     _require_file(source, "Braille image")
 
     m1_started = time.perf_counter()
-    dots_res = detect_dots(source, use_dipole_pairing=use_dipole_pairing)
+    dots_res = detect_dots(source)
     m1_ms = _elapsed_ms(m1_started)
 
     m2_started = time.perf_counter()
-    grid_res = dots_to_cells(
-        dots_res, use_physical_lattice=use_physical_lattice
-    )
+    grid_res = dots_to_cells(dots_res)
     m2_ms = _elapsed_ms(m2_started)
 
     m3_started = time.perf_counter()
@@ -148,7 +107,6 @@ def run_ocr_timed(
         grid_res,
         enable_correction=enable_correction,
         language=language,
-        **_correction_kwargs(bits_to_hindi, correction_mode),
     )
     m3_ms = _elapsed_ms(m3_started)
 
@@ -162,20 +120,13 @@ def run_ocr_timed(
 
 def run_pipeline_timed(
     image_path: Path,
-    use_dipole_pairing: bool = True,
-    use_physical_lattice: bool = True,
     enable_correction: bool = True,
     language: str = "hi",
-    correction_mode: str = DEFAULT_CORRECTION_MODE,
 ) -> tuple[PipelineResult, TimingDict]:
     """Run the OCR pipeline and return its results together with timings.
 
     Args:
         image_path: Photo or scan of an embossed Braille page.
-        use_dipole_pairing: Forwarded to
-            :func:`src.m1_dot_detect.detect_dots`.
-        use_physical_lattice: Forwarded to
-            :func:`src.m2_grid_cells.dots_to_cells`.
         enable_correction: Forwarded to
             :func:`src.m3_hindi_mapper.bits_to_hindi`.
         language: Braille language table forwarded to
@@ -183,9 +134,9 @@ def run_pipeline_timed(
             ``"en"`` and ``"ru"`` are supported.
 
     Returns:
-        ``((dots_res, grid_res, text_res, None), timings)``.  The timing
-        dictionary contains ``m1_ms``, ``m2_ms``, ``m3_ms`` and ``total_ms``
-        as non-negative floats in milliseconds.  The WAV path is always ``None``.
+        ``((dots_res, grid_res, text_res), timings)``.  The timing dictionary
+        contains ``m1_ms``, ``m2_ms``, ``m3_ms`` and ``total_ms`` as
+        non-negative floats in milliseconds.
     """
 
     source = _as_path(image_path, "image_path")
@@ -193,55 +144,42 @@ def run_pipeline_timed(
 
     pipeline_started = time.perf_counter()
 
-    (dots_res, grid_res, text_res), timings = run_ocr_timed(
+    results, timings = run_ocr_timed(
         source,
-        use_dipole_pairing=use_dipole_pairing,
-        use_physical_lattice=use_physical_lattice,
         enable_correction=enable_correction,
         language=language,
-        **_correction_kwargs(run_ocr_timed, correction_mode),
     )
 
     timings = dict(timings)
     timings["total_ms"] = _elapsed_ms(pipeline_started)
     timings = {name: float(value) for name, value in timings.items()}
 
-    return (dots_res, grid_res, text_res, None), timings
+    return results, timings
 
 
 def run_pipeline(
     image_path: Path,
-    use_dipole_pairing: bool = True,
-    use_physical_lattice: bool = True,
     enable_correction: bool = True,
     language: str = "hi",
-    correction_mode: str = DEFAULT_CORRECTION_MODE,
 ) -> PipelineResult:
-    """Run end-to-end Braille OCR (no speech synthesis).
+    """Run end-to-end Braille OCR.
 
-    This is the locked public contract from :mod:`src.contracts`, extended with
-    trailing optional research toggles.  The actual work lives in
-    :func:`run_pipeline_timed` so callers that need stage timings (such as the
-    desktop status bar) never duplicate pipeline logic.
+    The actual work lives in :func:`run_pipeline_timed` so callers that need
+    stage timings never duplicate pipeline logic.
 
     Args:
         image_path: Photo or scan of an embossed Braille page.
-        use_dipole_pairing: m1 highlight/shadow dipole pairing toggle.
-        use_physical_lattice: m2 physical-pitch lattice toggle.
         enable_correction: m3 1-bit autocorrect toggle.
         language: Braille language table: ``"hi"`` (default Bharati Hindi),
             ``"en"`` (English Grade 1) or ``"ru"`` (Russian Grade 1).
 
     Returns:
-        ``(dots_res, grid_res, text_res, None)``.  The WAV path is always ``None``.
+        ``(dots_res, grid_res, text_res)``.
     """
 
     results, _timings = run_pipeline_timed(
         image_path=image_path,
-        use_dipole_pairing=use_dipole_pairing,
-        use_physical_lattice=use_physical_lattice,
         enable_correction=enable_correction,
         language=language,
-        **_correction_kwargs(run_pipeline_timed, correction_mode),
     )
     return results

@@ -37,30 +37,28 @@ def _write_blank_image(path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def test_run_pipeline_returns_exact_four_tuple(tmp_path: Path) -> None:
+def test_run_pipeline_returns_exact_three_tuple(tmp_path: Path) -> None:
     image_path = _write_blank_image(tmp_path / "page.png")
 
     result = pipeline.run_pipeline(image_path)
 
     assert isinstance(result, tuple)
-    assert len(result) == 4
+    assert len(result) == 3
 
-    dots, grid, text, wav = result
+    dots, grid, text = result
     assert isinstance(dots, DotDetectionResult)
     assert isinstance(grid, GridResult)
     assert isinstance(text, TranslationResult)
-    assert wav is None
 
 
 def test_run_pipeline_accepts_string_paths(tmp_path: Path) -> None:
     image_path = _write_blank_image(tmp_path / "page.png")
 
-    dots, grid, text, wav = pipeline.run_pipeline(str(image_path))
+    dots, grid, text = pipeline.run_pipeline(str(image_path))
 
     assert isinstance(dots, DotDetectionResult)
     assert isinstance(grid, GridResult)
     assert isinstance(text, TranslationResult)
-    assert wav is None
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +71,7 @@ def test_run_pipeline_timed_returns_all_four_non_negative_floats(tmp_path: Path)
 
     (results, timings) = pipeline.run_pipeline_timed(image_path)
 
-    assert len(results) == 4
+    assert len(results) == 3
     assert set(timings) == {
         "m1_ms",
         "m2_ms",
@@ -97,25 +95,19 @@ def test_run_pipeline_delegates_to_timed_helper(
     )
     grid = GridResult(lines=[], annotated_image=np.zeros((2, 2, 3), dtype=np.uint8))
     text = TranslationResult(hindi_text="")
-    expected = (dots, grid, text, None)
+    expected = (dots, grid, text)
     observed: dict[str, object] = {}
 
     def fake_timed(
         image_path: Path,
-        use_dipole_pairing: bool = True,
-        use_physical_lattice: bool = True,
         enable_correction: bool = True,
         language: str = "hi",
     ) -> tuple[
-        tuple[DotDetectionResult, GridResult, TranslationResult, Path | None],
+        tuple[DotDetectionResult, GridResult, TranslationResult],
         dict[str, float],
     ]:
         observed["args"] = (Path(image_path),)
-        observed["flags"] = (
-            use_dipole_pairing,
-            use_physical_lattice,
-            enable_correction,
-        )
+        observed["enable_correction"] = enable_correction
         observed["language"] = language
         return expected, {
             "m1_ms": 1.0,
@@ -128,15 +120,13 @@ def test_run_pipeline_delegates_to_timed_helper(
 
     result = pipeline.run_pipeline(
         image_path,
-        use_dipole_pairing=False,
-        use_physical_lattice=False,
         enable_correction=False,
         language="en",
     )
 
     assert result is expected
     assert observed["args"] == (image_path,)
-    assert observed["flags"] == (False, False, False)
+    assert observed["enable_correction"] is False
     assert observed["language"] == "en"
 
 
@@ -176,16 +166,12 @@ def test_run_pipeline_wires_stages_in_contract_order(
     text = TranslationResult(hindi_text="क", unknown_cells=["111111"])
     calls: list[tuple[object, ...]] = []
 
-    def fake_detect_dots(
-        path: Path, use_dipole_pairing: bool = True
-    ) -> DotDetectionResult:
-        calls.append(("m1", Path(path), use_dipole_pairing))
+    def fake_detect_dots(path: Path) -> DotDetectionResult:
+        calls.append(("m1", Path(path)))
         return dots
 
-    def fake_dots_to_cells(
-        detection: DotDetectionResult, use_physical_lattice: bool = True
-    ) -> GridResult:
-        calls.append(("m2", detection, use_physical_lattice))
+    def fake_dots_to_cells(detection: DotDetectionResult) -> GridResult:
+        calls.append(("m2", detection))
         return grid
 
     def fake_bits_to_hindi(
@@ -202,25 +188,20 @@ def test_run_pipeline_wires_stages_in_contract_order(
 
     result = pipeline.run_pipeline(
         image_path,
-        use_dipole_pairing=False,
-        use_physical_lattice=False,
         enable_correction=False,
         language="ru",
     )
 
-    assert [call[0] for call in calls] == ["m1", "m2", "m3"]
-    assert calls[0][1] == image_path
-    assert calls[0][2] is False
-    assert calls[1][1] is dots
-    assert calls[1][2] is False
-    assert calls[2][1] is grid
-    assert calls[2][2] is False
-    assert calls[2][3] == "ru"
+    assert calls == [
+        ("m1", image_path),
+        ("m2", dots),
+        ("m3", grid, False, "ru"),
+    ]
 
+    assert result == (dots, grid, text)
     assert result[0] is dots
     assert result[1] is grid
     assert result[2] is text
-    assert result[3] is None
 
 
 # ---------------------------------------------------------------------------
@@ -378,13 +359,12 @@ def test_pipeline_decodes_synthetic_embossed_pages(
         tmp_path / "embossed.png", page, **render_options
     )
 
-    dots, grid, text, wav = pipeline.run_pipeline(image_path)
+    dots, grid, text = pipeline.run_pipeline(image_path)
 
     assert dots.dots
     assert grid.lines == page
     assert text.hindi_text == expected_text
     assert text.unknown_cells == []
-    assert wav is None
 
 
 def test_pipeline_recovers_one_bit_shadow_dropped_cell(tmp_path: Path) -> None:
@@ -394,29 +374,15 @@ def test_pipeline_recovers_one_bit_shadow_dropped_cell(tmp_path: Path) -> None:
         tmp_path / "shadow-drop.png", page, drop=(_MARGIN, _MARGIN)
     )
 
-    dots, grid, text, wav = pipeline.run_pipeline(image_path)
+    dots, grid, text = pipeline.run_pipeline(image_path)
 
     assert grid.lines == [[_cell(3), _cell(1, 3, 4), _cell(1, 2, 3)]]
     assert text.hindi_text == "कमल"
     assert text.unknown_cells == []
-    assert wav is None
 
     # The ablation path must decode the corrupted cell literally.
     baseline = pipeline.bits_to_hindi(grid, enable_correction=False)
     assert baseline.hindi_text == "ँमल"
-
-
-def test_pipeline_baseline_toggles_decode_clean_page(tmp_path: Path) -> None:
-    page = [[_cell(1, 3), _cell(1, 3, 4), _cell(1, 2, 3)]]
-    image_path = _render_braille_page(tmp_path / "baseline.png", page)
-
-    detection = pipeline.detect_dots(image_path, use_dipole_pairing=False)
-    grid = pipeline.dots_to_cells(detection, use_physical_lattice=False)
-    text = pipeline.bits_to_hindi(grid, enable_correction=False)
-
-    assert grid.lines == page
-    assert text.hindi_text == "कमल"
-    assert text.unknown_cells == []
 
 
 # ---------------------------------------------------------------------------
@@ -437,13 +403,12 @@ def test_pipeline_decodes_english_grade1_page(tmp_path: Path) -> None:
     ]
     image_path = _render_braille_page(tmp_path / "english.png", page)
 
-    dots, grid, text, wav = pipeline.run_pipeline(image_path, language="en")
+    dots, grid, text = pipeline.run_pipeline(image_path, language="en")
 
     assert dots.dots
     assert grid.lines == page
     assert text.hindi_text == "Hello"
     assert text.unknown_cells == []
-    assert wav is None
 
 
 def test_pipeline_decodes_russian_grade1_page(tmp_path: Path) -> None:
@@ -460,24 +425,22 @@ def test_pipeline_decodes_russian_grade1_page(tmp_path: Path) -> None:
     ]
     image_path = _render_braille_page(tmp_path / "russian.png", page)
 
-    dots, grid, text, wav = pipeline.run_pipeline(image_path, language="ru")
+    dots, grid, text = pipeline.run_pipeline(image_path, language="ru")
 
     assert dots.dots
     assert grid.lines == page
     assert text.hindi_text == "Привет"
     assert text.unknown_cells == []
-    assert wav is None
 
 
 def test_pipeline_decodes_english_numbers(tmp_path: Path) -> None:
     page = [[_cell(3, 4, 5, 6), _cell(1), _cell(1, 2), _cell(1, 4)]]
     image_path = _render_braille_page(tmp_path / "numbers.png", page)
 
-    _, grid, text, wav = pipeline.run_pipeline(image_path, language="en")
+    _, grid, text = pipeline.run_pipeline(image_path, language="en")
 
     assert grid.lines == page
     assert text.hindi_text == "123"
-    assert wav is None
 
 
 def test_pipeline_bits_to_hindi_accepts_custom_table() -> None:
@@ -501,43 +464,6 @@ def test_pipeline_rejects_unsupported_language(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported language"):
         pipeline.run_pipeline(image_path, language="fr")
-
-
-# ---------------------------------------------------------------------------
-# Correction-mode forwarding
-# ---------------------------------------------------------------------------
-
-
-def test_correction_mode_is_forwarded_to_m3(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    image_path = _write_blank_image(tmp_path / "page.png")
-    observed: list[str] = []
-
-    def fake_bits_to_hindi(
-        grid_result: GridResult,
-        enable_correction: bool = True,
-        language: str = "hi",
-        correction_mode: str = "safe",
-    ) -> TranslationResult:
-        observed.append(correction_mode)
-        return TranslationResult(hindi_text="")
-
-    monkeypatch.setattr(pipeline, "bits_to_hindi", fake_bits_to_hindi)
-
-    pipeline.run_ocr_timed(image_path, correction_mode="rules")
-    pipeline.run_pipeline_timed(image_path, correction_mode="safe")
-    pipeline.run_pipeline(image_path, correction_mode="safe")
-
-    assert observed == ["rules", "safe", "safe"]
-
-
-def test_pipeline_rejects_removed_full_correction_mode(tmp_path: Path) -> None:
-    image_path = _write_blank_image(tmp_path / "page.png")
-
-    with pytest.raises(ValueError, match="Unsupported correction mode"):
-        pipeline.run_ocr_timed(image_path, correction_mode="full")
 
 
 # ---------------------------------------------------------------------------

@@ -9,11 +9,8 @@ The implementation follows the grid-reconstruction ideas described in:
 Only the public ``dots_to_cells`` function is part of the module contract.  All
 other helpers are intentionally private and free to change.
 
-``dots_to_cells`` has two modes.  The default ``use_physical_lattice=True``
-reconstructs rows and columns with the physical Braille ratio lattice described
-below.  ``use_physical_lattice=False`` runs a deliberately naive row/column
-bounding-box baseline (no pitch recovery, no blank-row filling, no off-grid
-noise rejection) so the IEEE ablation study can compare the two cleanly.
+``dots_to_cells`` reconstructs rows and columns with the physical Braille
+ratio lattice described below.
 """
 
 from __future__ import annotations
@@ -1245,11 +1242,6 @@ def _draw_cell_debug(
     )
 
 
-# ---------------------------------------------------------------------------
-# Naive baseline (ablation mode, no physical pitch recovery)
-# ---------------------------------------------------------------------------
-
-
 def _finite_dots(detection: DotDetectionResult) -> list[tuple[float, float]]:
     """Return valid finite ``(x, y)`` pairs from ``detection.dots``."""
 
@@ -1262,105 +1254,17 @@ def _finite_dots(detection: DotDetectionResult) -> list[tuple[float, float]]:
     ]
 
 
-def _dots_to_cells_naive(detection: DotDetectionResult) -> GridResult:
-    """Simple row/column bounding-box baseline without physical pitch recovery.
-
-    This deliberately mirrors the textbook approach: cluster ``y`` values into
-    rows, group the rows into text lines with a plain gap threshold, cluster
-    ``x`` values into columns, and pair neighbouring columns into cells.  It
-    has no line-pitch lattice, no blank-row recovery and no off-grid noise
-    rejection, so it exists purely as the ablation baseline for the IEEE
-    comparison against :func:`dots_to_cells` with ``use_physical_lattice=True``.
-    """
-
-    annotated_image = _as_color_copy(detection.debug_image)
-    dots = _finite_dots(detection)
-    if not dots:
-        return GridResult(lines=[], annotated_image=annotated_image)
-
-    avg_radius = float(detection.avg_radius) if detection.avg_radius else 0.0
-    nearest = _median_nearest_distance(dots)
-    if nearest is None or nearest <= 1e-9:
-        radius = avg_radius if avg_radius > 0 else 1.0
-        spacing = max(1.0, 3.2 * radius)
-    else:
-        spacing = max(1.0, nearest)
-        if avg_radius > 0:
-            spacing = max(spacing, 2.0 * avg_radius)
-    dx = dy = spacing
-
-    rows = _cluster_rows(dots, tolerance=max(1.0, 0.45 * spacing))
-    if not rows:
-        return GridResult(lines=[], annotated_image=annotated_image)
-
-    # Plain gap threshold: rows closer than ~2 dot spacings belong to one line.
-    line_groups: list[list[_Row]] = [[rows[0]]]
-    for row in rows[1:]:
-        if row.y - line_groups[-1][-1].y > 2.1 * spacing:
-            line_groups.append([row])
-        else:
-            line_groups[-1].append(row)
-
-    output_lines: list[list[str]] = []
-    for line_rows in line_groups:
-        top_y = min(row.y for row in line_rows)
-        row_positions = [top_y + slot * dy for slot in range(_ROWS_PER_CELL)]
-        line_points = [point for row in line_rows for point in row.points]
-        columns = _cluster_columns(line_points, max(1.0, 0.6 * spacing))
-        cells = _build_cells(columns, dx)
-        cells.sort(key=lambda cell: cell.origin_x)
-
-        line_bits: list[str] = []
-        previous_origin: float | None = None
-        for cell in cells:
-            bits = _encode_cell(cell, row_positions, dx, dy)
-            if bits == _SPACE_CELL:
-                continue
-            if previous_origin is not None:
-                difference = cell.origin_x - previous_origin
-                steps = max(1, int(round(difference / (_CELL_PITCH_RATIO * dx))))
-                line_bits.extend([_SPACE_CELL] * max(0, steps - 1))
-            line_bits.append(bits)
-            _draw_cell_debug(
-                annotated_image,
-                cell.origin_x,
-                top_y,
-                dx,
-                dy,
-                avg_radius if avg_radius > 0 else 0.5 * spacing,
-                bits,
-            )
-            previous_origin = cell.origin_x
-
-        if line_bits:
-            output_lines.append(line_bits)
-
-    return GridResult(lines=output_lines, annotated_image=annotated_image)
-
-
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
 
-def dots_to_cells(
-    detection: DotDetectionResult, use_physical_lattice: bool = True
-) -> GridResult:
+def dots_to_cells(detection: DotDetectionResult) -> GridResult:
     """Group detected ``(x, y)`` dots into horizontal lines of 6-bit cells.
 
     Args:
         detection: Output of :func:`src.m1_dot_detect.detect_dots`.
-        use_physical_lattice: When ``True`` (default) reconstruct the page with
-            the full physical Braille ratio lattice (2.4 mm intra-cell spacing,
-            6.0 mm cell pitch, 10.0 mm line pitch) inferred from ``avg_radius``
-            and the observed dot gaps.  This recovers sparse rows, blank dot
-            rows, word spaces and off-grid noise rejection.  When ``False`` a
-            simpler naive row/column bounding-box baseline is used instead
-            (ablation mode for the IEEE study).
     """
-
-    if not use_physical_lattice:
-        return _dots_to_cells_naive(detection)
 
     annotated_image = _as_color_copy(detection.debug_image)
     dots = _finite_dots(detection)

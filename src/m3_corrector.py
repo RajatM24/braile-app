@@ -2,18 +2,13 @@
 
 This module is intentionally lightweight: it only uses the standard library
 (``gzip``, ``json``, ``math``, ``collections`` and ``pathlib``).  It provides
-two correction modes for :func:`src.m3_hindi_mapper.bits_to_hindi`:
+the Level 1A correction for :func:`src.m3_hindi_mapper.bits_to_hindi`:
 
-``"rules"``
-    Deterministic 1-bit Hamming-distance (+ grammar) correction identical to
-    the historical behaviour.  No N-gram table is loaded.
-
-``"safe"`` (Level 1A, default)
-    Never changes an already-valid letter cell.  Unknown cells follow the
-    ``"rules"`` path when the exact active language has no N-gram table.  When
-    a table is installed, ambiguous Hamming-1 candidates are scored with
-    left/right character context and repaired only if the winner beats the
-    runner-up by a strict margin (``MIN_MARGIN``).
+Never changes an already-valid letter cell.  Unknown cells use the
+deterministic unique-candidate repair when the exact active language has no
+N-gram table.  When a table is installed, ambiguous Hamming-1 candidates are
+scored with left/right character context and repaired only if the winner beats
+the runner-up by a strict margin (``MIN_MARGIN``).
 
 Language isolation
 ------------------
@@ -33,15 +28,10 @@ import json
 import math
 from pathlib import Path
 
-CORRECTION_MODES = ("rules", "safe")
-SUPPORTED_CORRECTION_MODES = CORRECTION_MODES
-DEFAULT_CORRECTION_MODE = "safe"
-
 # Strict log-probability margin.  Scores are natural logs, so a margin of 1.0
 # requires the top candidate to be at least e**1 ~= 2.7x more likely than the
 # runner-up.
 MIN_MARGIN = 1.0
-SAFE_MIN_MARGIN = MIN_MARGIN
 
 # Log-probability assigned to characters/transitions absent from a model.
 UNKNOWN_LOGPROB = math.log(1e-6)
@@ -77,16 +67,11 @@ class NgramModel:
 
 
 __all__ = [
-    "CORRECTION_MODES",
-    "SUPPORTED_CORRECTION_MODES",
-    "DEFAULT_CORRECTION_MODE",
     "DEFAULT_MODEL_DIR",
     "MIN_MARGIN",
-    "SAFE_MIN_MARGIN",
     "MODEL_SCHEMA_VERSION",
     "LEXICON_SCHEMA_VERSION",
     "NgramModel",
-    "validate_correction_mode",
     "normalise_language",
     "normalize_language",
     "ngram_model_path",
@@ -112,26 +97,6 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Validation and model loading
 # ---------------------------------------------------------------------------
-
-
-def validate_correction_mode(mode: str) -> str:
-    """Validate and return a normalised correction mode.
-
-    Unknown/non-string modes raise :class:`ValueError`.
-    """
-
-    if not isinstance(mode, str):
-        raise ValueError(
-            f"Unsupported correction mode {mode!r}. "
-            f"Supported: {', '.join(CORRECTION_MODES)}."
-        )
-    normalised = mode.strip().lower()
-    if normalised not in CORRECTION_MODES:
-        raise ValueError(
-            f"Unsupported correction mode {mode!r}. "
-            f"Supported: {', '.join(CORRECTION_MODES)}."
-        )
-    return normalised
 
 
 def normalise_language(language: str) -> str:
@@ -544,7 +509,6 @@ def correct_unknown_cell(
     *,
     language: str,
     valid_cells: frozenset[str] | set[str],
-    mode: str = DEFAULT_CORRECTION_MODE,
     model: NgramModel | None = None,
     candidate_texts: dict[str, str] | None = None,
     rules_candidate: str | None = None,
@@ -553,16 +517,12 @@ def correct_unknown_cell(
     right_contexts: dict[str, str] | None = None,
     min_margin: float = MIN_MARGIN,
 ) -> str | None:
-    """Choose a Hamming-1 repair for an unknown cell under *mode*.
+    """Choose a Hamming-1 repair for an unknown cell.
 
     ``candidate_texts`` maps the active language's legal candidate cells to
     their decoded text; only candidates that are also Hamming-1 neighbours of
     *cell* and present in ``valid_cells`` are considered.
     """
-
-    mode = validate_correction_mode(mode)
-    if mode == "rules":
-        return rules_candidate
 
     model = _matching_model(language, model)
     neighbours = valid_neighbours(cell, valid_cells)

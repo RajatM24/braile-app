@@ -584,7 +584,6 @@ def translate_lang(
     language: str = "hi",
     enable_correction: bool = True,
     custom_table: dict[str, str] | None = None,
-    correction_mode: str = "safe",
 ) -> TranslationResult:
     """Run the decoder with an explicit language or custom table."""
 
@@ -593,7 +592,6 @@ def translate_lang(
         enable_correction=enable_correction,
         language=language,
         custom_table=custom_table,
-        correction_mode=correction_mode,
     )
 
 
@@ -945,16 +943,6 @@ def test_marathi_valid_token_1bit_repair_requires_correction_on() -> None:
     assert result.hindi_text == "नहहमी"
 
 
-def test_marathi_valid_token_1bit_repair_is_safe_mode_only() -> None:
-    result = translate_lang(
-        _MR_NAHAHMI,
-        language="mr",
-        correction_mode="rules",
-    )
-    assert result.hindi_text == "नहहमी"
-    assert result.unknown_cells == []
-
-
 def test_marathi_valid_token_repair_preserves_trailing_danda() -> None:
     result = translate_lang([*_MR_AARE, "010011"], language="mr")
     assert result.hindi_text == "आहे।"
@@ -987,7 +975,6 @@ def test_right_context_preview_uses_post_candidate_state() -> None:
         [],
         True,
         language="mr",
-        correction_mode="safe",
     )
     # अएलर: replacing अ (100000) with क (101000) makes the following
     # ए cell preview as the dependent matra े rather than independent ए.
@@ -1067,15 +1054,6 @@ def test_custom_table_must_be_a_mapping() -> None:
 # -- Correction modes and language isolation --------------------------------
 
 
-@pytest.mark.parametrize("mode", ["full", "unknown-mode"])
-def test_invalid_correction_mode_raises_value_error(mode: str) -> None:
-    with pytest.raises(ValueError, match="Unsupported correction mode"):
-        bits_to_hindi(
-            GridResult(lines=[[cell(1, 3)]], annotated_image=_IMAGE),
-            correction_mode=mode,
-        )
-
-
 def test_marathi_without_model_falls_back_to_rules(tmp_path) -> None:
     unknown = cell(2, 3, 5, 6)
     result = bits_to_hindi(
@@ -1084,7 +1062,6 @@ def test_marathi_without_model_falls_back_to_rules(tmp_path) -> None:
             annotated_image=_IMAGE,
         ),
         language="mr",
-        correction_mode="safe",
         model_dir=tmp_path,
     )
 

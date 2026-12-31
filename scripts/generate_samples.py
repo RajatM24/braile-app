@@ -41,7 +41,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.m3_corrector import has_ngram_model  # noqa: E402
 from src.m3_hindi_mapper import (  # noqa: E402
     ALPHABETIC_PUNCTUATION,
     ANUSVARA,
@@ -536,7 +535,7 @@ def generate_samples(output_dir: Path) -> None:
 def _run_ocr(path: Path, **kwargs: object):
     """Run the real OCR pipeline."""
 
-    dots, grid, translation, _wav = run_pipeline(
+    dots, grid, translation = run_pipeline(
         path,
         **kwargs,
     )
@@ -595,13 +594,11 @@ def verify_samples(output_dir: Path) -> bool:
 
             # 04 must also fail/contain unknown cells with correction disabled.
             if spec.filename == "04_hindi_1bit_demo.png":
-                off_dots, off_grid, off_translation = _run_ocr(
+                _off_dots, _off_grid, off_translation = _run_ocr(
                     path,
                     language=spec.language,
                     enable_correction=False,
-                    correction_mode="safe",
                 )
-                del off_dots, off_grid
                 off_fails = (
                     off_translation.hindi_text != spec.expected_text
                     or bool(off_translation.unknown_cells)
@@ -616,53 +613,6 @@ def verify_samples(output_dir: Path) -> bool:
                     notes.append(
                         "correction OFF -> "
                         f"{_format_result(off_translation)}"
-                    )
-                if has_ngram_model("hi"):
-                    _rules_dots, _rules_grid, rules_translation = _run_ocr(
-                        path,
-                        language=spec.language,
-                        enable_correction=True,
-                        correction_mode="rules",
-                    )
-                    notes.append(
-                        "correction rules -> "
-                        f"{_format_result(rules_translation)}"
-                    )
-                    if rules_translation.hindi_text == spec.expected_text:
-                        notes.append(
-                            "(rules also recovered; tie is not visible)"
-                        )
-                else:
-                    notes.append(
-                        "ngram_hi.json.gz absent; Safe cannot resolve the "
-                        "2-neighbour tie"
-                    )
-                    ok = False
-
-            # 03 is probed under both ablations; report any visible difference.
-            if spec.filename == "03_hindi_tilted.png":
-                for label, kwargs in (
-                    (
-                        "dipole OFF",
-                        {"use_dipole_pairing": False},
-                    ),
-                    (
-                        "lattice OFF",
-                        {"use_physical_lattice": False},
-                    ),
-                ):
-                    _a_dots, _a_grid, ablation = _run_ocr(
-                        path,
-                        language=spec.language,
-                        **kwargs,
-                    )
-                    differs = (
-                        ablation.hindi_text != spec.expected_text
-                        or bool(ablation.unknown_cells)
-                    )
-                    notes.append(
-                        f"{label} -> {_format_result(ablation)}"
-                        + (" (DIFFERS)" if differs else " (same)")
                     )
 
             status = "OK" if ok else "FAIL"
