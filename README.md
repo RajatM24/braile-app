@@ -4,6 +4,38 @@ Repository: `https://github.com/RajatM24/braile-app.git`
 
 Converts embossed Braille page images into Unicode text (Hindi/Marathi Bharati, English Grade 1, Russian Grade 1). The lean pipeline runs `detect_dots -> dots_to_cells -> bits_to_hindi` and returns the 3-tuple `(DotDetectionResult, GridResult, TranslationResult)`.
 
+## Setup / Install
+
+Use Python 3.12 with a project-local virtual environment.
+
+**Linux / macOS**
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+**Windows (PowerShell)**
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+With `uv` installed you can instead run `uv venv --python 3.12 .venv` and `uv pip install -r requirements.txt`. `requirements.txt` is the source of truth for dependencies; `pyproject.toml` only holds the pytest configuration.
+
+Optional system requirements:
+- On Linux, install `python3-tk` if Tkinter is not already available.
+- Devanagari fonts: `Noto Sans Devanagari` on Linux, or `Nirmala UI` / `Mangal` on Windows. The UI falls back to the system default font if none of these are installed.
+
+Once dependencies are installed, launch the desktop app from the activated environment (cross-platform, no `uv` required):
+
+```bash
+python -m src.m4_ui
+```
+
 ## Team Ownership
 - **Rajat (repository owner / maintainer)**: Manages `main`, PR merges, `AGENTS.md`, and cross-module integration.
 - **Rasika (`src/m1_dot_detect.py`)**: Image cleanup, deskewing, and raised Braille dot detection.

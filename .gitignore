@@ -6,7 +6,5 @@ __pycache__/
 tmp/
 output/
 docs/papers/
-models/*.onnx
-models/*.onnx.json
 .DS_Store
 Thumbs.db

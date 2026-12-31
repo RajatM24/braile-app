@@ -6,7 +6,8 @@ stages:
 ``m1_dot_detect`` -> ``m2_grid_cells`` -> ``m3_hindi_mapper``
 
 The decoder language is selectable through ``language=``: ``"hi"`` (default
-Bharati Hindi), ``"en"`` (English Grade 1) and ``"ru"`` (Russian Grade 1).
+Bharati Hindi), ``"mr"`` (Marathi Bharati), ``"en"`` (English Grade 1) and
+``"ru"`` (Russian Grade 1).
 
 This module intentionally contains no UI code.  It only knows about files and
 the dataclasses from :mod:`src.contracts`, so the desktop application and any
@@ -83,7 +84,7 @@ def run_ocr_timed(
             :func:`src.m3_hindi_mapper.bits_to_hindi`.
         language: Braille language table forwarded to
             :func:`src.m3_hindi_mapper.bits_to_hindi`.  ``"hi"`` (default),
-            ``"en"`` and ``"ru"`` are supported.
+            ``"mr"``, ``"en"`` and ``"ru"`` are supported.
 
     Returns:
         A ``(results, timings)`` pair where ``results`` contains the dot,
@@ -131,7 +132,7 @@ def run_pipeline_timed(
             :func:`src.m3_hindi_mapper.bits_to_hindi`.
         language: Braille language table forwarded to
             :func:`src.m3_hindi_mapper.bits_to_hindi`.  ``"hi"`` (default),
-            ``"en"`` and ``"ru"`` are supported.
+            ``"mr"``, ``"en"`` and ``"ru"`` are supported.
 
     Returns:
         ``((dots_res, grid_res, text_res), timings)``.  The timing dictionary
@@ -171,7 +172,8 @@ def run_pipeline(
         image_path: Photo or scan of an embossed Braille page.
         enable_correction: m3 1-bit autocorrect toggle.
         language: Braille language table: ``"hi"`` (default Bharati Hindi),
-            ``"en"`` (English Grade 1) or ``"ru"`` (Russian Grade 1).
+            ``"mr"`` (Marathi Bharati), ``"en"`` (English Grade 1) or
+            ``"ru"`` (Russian Grade 1).
 
     Returns:
         ``(dots_res, grid_res, text_res)``.
